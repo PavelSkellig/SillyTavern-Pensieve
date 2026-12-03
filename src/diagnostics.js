@@ -11,10 +11,10 @@ const severities=new Set(['error','warning','info']),statuses=new Set(['error','
 const read=(o,k)=>{try{return o?.[k];}catch{return undefined;}};
 const version=value=>typeof value==='string'?value.match(/\b\d{1,3}\.\d{1,3}\.\d{1,3}\b/)?.[0]??null:null;
 const count=value=>Number.isSafeInteger(value)&&value>=0&&value<=1e7?value:null;
-const generationKinds={create:'создание',regenerate:'перегенерация',continue:'продолжение'};
+const generationKinds={create:'создание',regenerate:'перегенерация',continue:'продолжение',translate:'перевод'};
 const saveResults={draft:'черновик',saved:'подтверждено',waiting:'ожидает проверки',error:'ошибка',canceled:'отменено'};
 const generationLevels={summary:'Глава',arc:'Часть',volume:'Том'};
-const generationPhases={draft:'сводка источников',reduce:'сжатие промежуточных сводок',synthesis:'объединение',coverage:'проверка охвата'};
+const generationPhases={draft:'сводка источников',reduce:'сжатие промежуточных сводок',synthesis:'объединение',coverage:'проверка охвата',translation:'перевод'};
 const privateReference=value=>typeof value!=='string'||!value?null:/^(?:ref-[a-f0-9]{16}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(value)
     ?value:'ref-'+fingerprint({name:'generation-reference',mes:value.slice(0,200)}).slice(0,16);
 function validGeneration(value){

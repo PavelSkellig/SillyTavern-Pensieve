@@ -43,7 +43,9 @@ export function createHost(context,core,chats,fetcher=globalThis.fetch,diagnosti
                 if(JSON.stringify(await host.statisticsCounter())!==JSON.stringify(recipe))throw Error('Токенизатор изменился.');
                 let body,endpoint;if(recipe.tokenizer==='remote-textgen'){const api=await import('/scripts/textgen-settings.js');endpoint='/api/tokenizers/remote/textgenerationwebui/encode';body={text,api_type:api.textgenerationwebui_settings.type,url:api.getTextGenServer(),model:api.getTextGenModel()};}else{const {kai_settings}=await import('/scripts/kai-settings.js');endpoint='/api/tokenizers/remote/kobold/count';body={text,url:kai_settings.api_server};}
                 const response=await fetcher(endpoint,{method:'POST',headers:context().getRequestHeaders(),body:JSON.stringify(body),signal});if(!response.ok)throw Error('Удалённый токенизатор не ответил.');const data=await response.json();
-                if(!Array.isArray(data.ids)||!data.ids.length||JSON.stringify(await host.statisticsCounter())!==JSON.stringify(recipe))throw Error('Токенизатор изменился или недоступен.');return data.ids.length;
+                const count=Array.isArray(data.ids)&&data.ids.length?data.ids.length:data.count;
+                if(!Number.isSafeInteger(count)||count<=0||JSON.stringify(await host.statisticsCounter())!==JSON.stringify(recipe))throw Error('Токенизатор изменился или недоступен.');
+                return count;
             }
             if(recipe.kind!=='server'||!TOKENIZER_NAMES.has(recipe.tokenizer))throw Error('Точный токенизатор недоступен.');
             const endpoint=`/api/tokenizers/${recipe.tokenizer}/encode`+(recipe.tokenizer==='openai'?`?model=${encodeURIComponent(recipe.model??'')}`:'');

@@ -854,6 +854,23 @@
 #pensieve-panel[data-theme="light"] .pv-home h3 {display:flex;gap:10px;align-items:center}
 #pensieve-panel[data-theme="light"] .pv-home h3::after {content:"";height:1px;flex:1;background:var(--pv-line)}
 #pensieve-panel .pv-home-counts {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
+#pensieve-panel .pv-context-savings {
+    display:grid;
+    gap:4px;
+    margin:10px 0 0;
+    padding:8px 0 0;
+    border-top:1px solid var(--pv-line);
+    color:var(--pv-text);
+    font-size:12px;
+    line-height:1.4;
+}
+#pensieve-panel .pv-context-savings h4 {margin:0;font-size:inherit;font-weight:650}
+#pensieve-panel .pv-context-savings-values {display:grid;gap:3px}
+#pensieve-panel .pv-context-savings-values p {margin:1px 0 0;font-size:11px;overflow-wrap:anywhere}
+#pensieve-panel .pv-context-savings-pair {display:flex;justify-content:space-between;align-items:baseline;gap:4px 8px;flex-wrap:wrap}
+#pensieve-panel .pv-context-savings-pair strong {font-weight:600;font-variant-numeric:tabular-nums;text-align:end}
+#pensieve-panel .pv-context-savings-bar {height:4px;margin:3px 0;border-radius:4px;background:var(--pv-line);overflow:hidden}
+#pensieve-panel .pv-context-savings-bar span {display:block;height:100%;border-radius:inherit;background:var(--pv-bronze)}
 #pensieve-panel .pv-count-card {
     display:grid;
     justify-items:center;
@@ -1013,6 +1030,39 @@
 #pensieve-panel .pv-memory-meter {height:10px;margin:9px 0 6px;background:var(--pv-active);border-radius:8px;overflow:hidden}
 #pensieve-panel .pv-memory-meter > span {display:block;height:100%;background:var(--pv-bronze);border-radius:inherit}
 #pensieve-panel .pv-memory-caption, #pensieve-panel .pv-memory-usage-footer, #pensieve-panel .pv-macro-status {font-size:12px;color:var(--pv-muted)}
+#pensieve-panel .pv-memory-selection-tools {
+    display:flex;
+    flex:0 0 auto;
+    align-items:center;
+    gap:6px;
+    min-height:44px;
+}
+#pensieve-panel .pv-memory-selection-tools button {min-height:44px;padding:5px 9px;font-size:12px;white-space:nowrap}
+#pensieve-panel .pv-memory-selection-tools button:last-child {inline-size:8.5em;font-variant-numeric:tabular-nums}
+#pensieve-panel .pv-memory-selection-tools button[aria-pressed="true"] {
+    background:var(--pv-active);
+    border-color:var(--pv-bronze);
+}
+#pensieve-panel .pv-memory-bookmark {display:none}
+#pensieve-panel .pv-content[data-selecting="true"] .pv-memory-card {
+    border-inline-start:3px solid transparent;
+    cursor:pointer;
+}
+#pensieve-panel .pv-content[data-selecting="true"] .pv-memory-card:has(.pv-memory-bookmark[aria-checked="true"]) {
+    border-inline-start-color:var(--pv-bronze);
+}
+#pensieve-panel .pv-content[data-selecting="true"] .pv-memory-bookmark {
+    display:grid;
+    place-items:center;
+    flex:0 0 44px;
+    min-width:44px;
+    min-height:44px;
+    padding:0;
+    color:var(--pv-bronze);
+    background:transparent;
+    border:1px solid transparent;
+}
+#pensieve-panel .pv-memory-bookmark[aria-checked="true"] .pv-outline {fill:currentColor}
 #pensieve-panel .pv-delivery-mode {padding:3px 10px;border:1px solid var(--pv-line);border-radius:20px;background:var(--pv-panel);font-size:12px}
 #pensieve-panel textarea, #pensieve-panel .pv-prompt-editor {max-width:100%;min-width:0;overflow-x:auto;word-break:normal}
 #pensieve-panel .pv-preset-actions button, #pensieve-panel .pv-prompt-tabs button {word-break:normal;overflow-wrap:normal;white-space:normal}
@@ -1045,6 +1095,13 @@
 #pensieve-panel .pv-basic-options{min-width:0;width:100%;box-sizing:border-box}#pensieve-panel .pv-basic-options>h4{margin:12px 0 5px;font:600 17px/1.4 Georgia,serif}#pensieve-panel .pv-basic-options>label:has(>input[type="checkbox"]){display:flex;flex-direction:row;align-items:center;gap:8px;min-height:36px;cursor:pointer}
 
 .pensieve .pv-draft-indicator { display: block; color: var(--pv-bronze); }
+.pensieve.pv-editor .pv-summary-editor {min-width:0;overflow-wrap:anywhere}
+.pensieve.pv-editor .pv-summary-tabs {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.pensieve.pv-editor .pv-summary-tabs button {min-width:0;white-space:normal;line-height:1.3}
+.pensieve.pv-editor .pv-summary-tabs button[aria-pressed="true"] {border-color:var(--pv-bronze);background:var(--pv-active)}
+.pensieve.pv-editor .pv-summary-tabs[hidden],
+.pensieve.pv-editor .pv-summary-editor [hidden],
+.pensieve.pv-editor .pv-summary-editor p:empty {display:none}
 @media (max-width: 600px) {
     #pensieve-panel:not(.pv-keyboard-open) {
         --pv-panel-top: calc(var(--topBarBlockSize, 40px) + 6px);

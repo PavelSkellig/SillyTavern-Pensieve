@@ -108,17 +108,38 @@ export function importedSourceConflicts(entries,chat) {
     }
     return conflicts;
 }
+export const translationSourceHash=text=>fingerprint({name:'translation-source',mes:text.replace(/\r\n?/g,'\n')});
+export const currentTranslation=entry=>typeof entry.translation?.text==='string'&&Boolean(entry.translation.text.trim())&&
+    typeof entry.text==='string'&&entry.translation.sourceHash===translationSourceHash(entry.text);
+export const selectedMemoryText=entry=>entry.translation?.language==='en'&&currentTranslation(entry)?entry.translation.text:entry.text;
+
+export function validateTranslation(value) {
+    if(!value||!['original','en'].includes(value.language)||typeof value.sourceHash!=='string'||!/^[a-f0-9]{32}$/.test(value.sourceHash))throw Error('Повреждены сведения о переводе воспоминания.');
+    return {text:requireText(value.text,'английский перевод'),sourceHash:value.sourceHash,language:value.language};
+}
+
+export function translationForSave(text,value) {
+    if(value==null)return undefined;
+    const translation=validateTranslation(value);
+    if(!currentTranslation({text,translation}))translation.language='original';
+    return translation;
+}
+
 export function memoryText(entries,settings,orderedEntries=null) {
     const active=orderedEntries??memoryEntries(entries);
     if(!active.length)return '';
-    return [settings.pastNoteEnabled?settings.pastNote:'',...active.map(e=>`[${LEVELS[e.type].name}: ${e.title}]\n${e.text}`)].filter(Boolean).join('\n\n');
+    return [settings.pastNoteEnabled?settings.pastNote:'',...active.map(e=>`[${LEVELS[e.type].name}: ${e.title}]\n${selectedMemoryText(e)}`)].filter(Boolean).join('\n\n');
 }
 export function reviseEntry(entries,id,patch) {
     const entry=entries.find(e=>e.id===id); if(!entry)throw Error('Запись не найдена.');
     if(typeof patch.text!=='string'||!patch.text.trim()||typeof patch.title!=='string'||!patch.title.trim())throw Error('Название и текст не должны быть пустыми.');
-    entry.history.push({version:entry.version,title:entry.title,text:entry.text,updatedAt:entry.updatedAt,...(entry.compression?{compression:clone(entry.compression)}:{})});
+    const translation=translationForSave(patch.text,Object.hasOwn(patch,'translation')?patch.translation:entry.translation);
+    const changed=entry.title!==patch.title||entry.text!==patch.text;
+    entry.history.push({version:entry.version,title:entry.title,text:entry.text,updatedAt:entry.updatedAt,
+        ...(entry.compression?{compression:clone(entry.compression)}:{}),...(entry.translation?{translation:clone(entry.translation)}:{})});
     entry.title=patch.title;entry.text=patch.text;entry.version++;entry.updatedAt=new Date().toISOString();
-    for(const parent of hierarchyIndex(entries).ancestors(entry))parent.needsReview=true;
+    if(translation)entry.translation=translation;else delete entry.translation;
+    if(changed)for(const parent of hierarchyIndex(entries).ancestors(entry))parent.needsReview=true;
     return entry;
 }
 export const exportArchive = archive => ({format:'pensieve',version:1,exportedAt:new Date().toISOString(),archive:clone(archive)});
@@ -144,7 +165,9 @@ export function validateArchive(input) {
             createdAt:requireText(e.createdAt,'createdAt',100),updatedAt:requireText(e.updatedAt??e.createdAt,'updatedAt',100),sources,
             summaryIds:e.summaryIds.map(id=>requireText(id,'summaryId',200)),
             ...(e.type==='volume'?{chapterIds:e.chapterIds.map(id=>requireText(id,'chapterId',200))}:{}),
-            history:e.history.map(h=>({version:Number(h.version)||1,title:requireText(h.title,'history title',2000),text:requireText(h.text,'history text'),updatedAt:typeof h.updatedAt==='string'?h.updatedAt:e.createdAt,...(h.compression!==undefined?{compression:validateCompression(h.compression)}:{})})),
+            history:e.history.map(h=>({version:Number(h.version)||1,title:requireText(h.title,'history title',2000),text:requireText(h.text,'history text'),updatedAt:typeof h.updatedAt==='string'?h.updatedAt:e.createdAt,
+                ...(h.compression!==undefined?{compression:validateCompression(h.compression)}:{}),...(h.translation!==undefined?{translation:validateTranslation(h.translation)}:{})})),
+            ...(e.translation!==undefined?{translation:validateTranslation(e.translation)}:{}),
             ...(e.compression!==undefined?{compression:validateCompression(e.compression)}:{}),
             needsReview:!!e.needsReview,restored:!!e.restored,imported:!!e.imported,preset:typeof e.preset==='string'?e.preset:'',
             ...(e.origin?{origin:clone(e.origin)}:{}),...(e.sourceChat!==undefined?{sourceChat:e.sourceChat}:{}),...(e.detachedSources!==undefined?{detachedSources:e.detachedSources}:{}),...(e.backupActive!==undefined?{backupActive:e.backupActive}:{}),

@@ -2,17 +2,19 @@ import {guardAction,setErrorSink} from './diagnostics-view.js';
 import {describeError,tagError,trace,errorMeta} from './diagnostics.js';
 import {VERSION as UI_VERSION} from './version.js';
 import {presetList,selectPreset,createPreset,renamePreset,deletePreset,restoreBuiltin,exportPreset,importPreset,mergePromptGroups} from './prompt-presets.js';
-import {KEY,defaults,clone,bytes,WARN_ARCHIVE_BYTES,exportArchive,chronological,captureRange,findOverlaps,inspectSources,fingerprint,matchesSourceFingerprint,hasDetachedSources} from './core.js';
+import {KEY,defaults,clone,bytes,WARN_ARCHIVE_BYTES,exportArchive,chronological,captureRange,findOverlaps,inspectSources,fingerprint,matchesSourceFingerprint,hasDetachedSources,currentTranslation,selectedMemoryText} from './core.js';
 import {memoryViewState,filterArchive,entryDisplayTitle} from './view-state.js';
 import {LEVELS,childrenIds,hierarchyIndex,entryNumber,relationLabel} from './hierarchy.js';
 import {createBackup,parseBackup,planRestore} from './backup.js';
 import {bounded} from './save-recovery.js';
 import {GenerationView,operationLabel} from './generation-view.js';
 import {validateCompression,compressionValues} from './compression.js';
+import {ContextSavings,countRoleTexts} from './context-savings.js';
 import {contentsRanges,contentsTree,messageLabels} from './source-links.js';
 import {OMISSION_KINDS} from './coverage.js';
 import {PANEL_THEMES,panelTheme} from './themes.js';
 import {CONNECTION_MODES} from './generation-connection.js';
+import {originalLanguage} from './summary-language.js';
 
 export {UI_VERSION};
 
@@ -22,6 +24,7 @@ const button=(text,fn,primary=false)=>{const b=el('button',{type:'button',class:
 const iconButton=(text,fn,glyph,primary=false)=>{const b=button('',fn,primary);b.append(el('i',{class:'fa-solid '+glyph,'aria-hidden':'true'}),el('span',{},text));return b;};
 const TAB_ICONS={home:'home',archive:'archive',memory:'brain',prompts:'prompts',settings:'settings'};
 const LEVEL_ICONS={summary:'book',arc:'layers',volume:'volume'};
+const SELECTION_KEYS={summary:'chosen',arc:'chaptersChosen',volume:'volumesChosen'};
 const sprite=new URL('../assets/icons_outline_sprite.svg',import.meta.url);
 function outlineIcon(name,extraClass=''){
     const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg'),use=document.createElementNS(ns,'use');
@@ -41,10 +44,19 @@ const fileTrace=(operation,fn)=>trace({code:operation.endsWith('export')?'DATA-0
 async function copy(text){try{await navigator.clipboard.writeText(text);}catch{const t=el('textarea',{},text);document.body.append(t);t.select();const success=document.execCommand('copy');t.remove();if(!success)throw Error('Браузер запретил копирование. Выделите текст и скопируйте вручную.');}}
 
 export class UI {
-    constructor(engine) {this.e=engine;this.tab='memory';this.archiveTab='summary';this.archiveFilter='all';this.archiveSearch='';this.arcOrderManual=false;this.volumeOrderManual=false;this.promptTab='summary';this.start=null;this.end=null;this.rangeEdges={start:null,end:null};this.rangeChatKey=null;this.rangeCache=new Map();this.chosen=[];this.chaptersChosen=[];this.editor=null;this.timer=null;this.renderId=0;this.windowState='closed';this.resumeDirty=false;setErrorSink((error,meta)=>this.issue(error,meta));}
+    constructor(engine) {this.e=engine;this.tab='memory';this.archiveTab='summary';this.archiveFilter='all';this.archiveSearch='';this.arcOrderManual=false;this.volumeOrderManual=false;this.promptTab='summary';this.start=null;this.end=null;this.rangeEdges={start:null,end:null};this.rangeChatKey=null;this.rangeCache=new Map();this.chosen=[];this.chaptersChosen=[];this.volumesChosen=[];this.memorySelecting=false;this.editor=null;this.timer=null;this.renderId=0;this.windowState='closed';this.resumeDirty=false;setErrorSink((error,meta)=>this.issue(error,meta));}
     async mount(html) {
         const template=el('template');template.innerHTML=html;document.body.append(template.content);
         this.panel=document.querySelector('#pensieve-panel');this.content=this.panel.querySelector('.pv-content');
+        this.memorySelectionTools=el('div',{class:'pv-memory-selection-tools',hidden:true});
+        this.memorySelectionToggle=button('Выбрать записи',()=>{
+            this.memorySelecting=!this.memorySelecting;
+            this.updateMemorySelection();
+        });
+        this.memorySelectionCount=button('',()=>this.showMemorySelection());
+        this.memorySelectionCount.setAttribute('aria-live','polite');
+        this.memorySelectionTools.append(this.memorySelectionToggle,this.memorySelectionCount);
+        this.panel.querySelector('.pv-footer').prepend(this.memorySelectionTools);
         const head=this.panel.querySelector('.pv-header');
         head.classList.add('pv-hero');
         const overlay=head.querySelector('.pv-hero-overlay')??el('div',{class:'pv-hero-overlay'});
@@ -118,10 +130,14 @@ export class UI {
             if(c.eventTypes[name])c.eventSource.on(c.eventTypes[name],()=>this.refreshGenerationProfiles?.());
         }
         if(c.eventTypes.APP_READY)c.eventSource.on(c.eventTypes.APP_READY,guardAction(mountMenu,{code:'UI-001',stage:'ui',operation:'ui',severity:'warning'}));
+        for(const name of ['MAIN_API_CHANGED','CHATCOMPLETION_SOURCE_CHANGED','CHATCOMPLETION_MODEL_CHANGED','OAI_PRESET_CHANGED_AFTER','PRESET_CHANGED','SETTINGS_UPDATED','ONLINE_STATUS_CHANGED']){
+            if(c.eventTypes[name])c.eventSource.on(c.eventTypes[name],()=>{if(this.panel.open&&this.tab==='home')this.schedule();});
+        }
         c.eventSource.on(c.eventTypes.CHAT_CHANGED,guardAction(()=>{
             try{if(this.e.busy)this.e.cancel('chat-changed');}catch(error){this.issue(error,{code:'INT-004',stage:'unlock'});}finally{this.generationView?.clear();}
             try{this.e.host.inject('');}catch(error){this.issue(error,{code:'UI-001',stage:'ui',severity:'warning'});}
-            this.loadRange();this.chosen=[];this.chaptersChosen=[];this.arcOrderManual=false;this.volumeOrderManual=false;this.archiveSearch='';
+            this.loadRange();this.chosen=[];this.chaptersChosen=[];this.volumesChosen=[];this.memorySelecting=false;this.arcOrderManual=false;this.volumeOrderManual=false;this.archiveSearch='';
+            this.updateMemorySelection();
             this.resumeDirty=true;
             this.panel.querySelector('.pv-chat-name').textContent=this.e.host.context().chatId?`Чат: ${this.e.host.context().chatId}`:'Общие настройки · чат не открыт';
             if(this.editor){this.editor.close();this.editor.remove();this.editor=null;}
@@ -365,21 +381,27 @@ export class UI {
     async refresh(render=false,snapshot=null) {
         if(render)clearTimeout(this.timer);
         if(this.windowState!=='open')this.resumeDirty=true;
-        const tab=this.tab;
+        const tab=this.tab,session=this.renderSession;
         this.applyTheme();
         const memory=snapshot??await this.memorySnapshot();this.lastMemory=memory;try{this.decorateMessages();}catch(error){this.issue(error,{code:'UI-001',stage:'ui',severity:'warning'});}
         if(memory.blocked&&tab!=='memory'&&!this.diagnosticsView?.visible&&!this.diagnosticOperationDismissed){this.memoryNotice=memory.reason;this.showNotice(memory.reason);}
         else if(this.panel.querySelector('.pv-notice').textContent===this.memoryNotice){this.showNotice('');this.memoryNotice=null;}
         if(render&&this.panel.open&&this.tab===tab)await this.render(memory);
+        else if(this.panel.open&&tab==='home'&&this.tab===tab&&session===this.renderSession&&this.isCurrentSession()){
+            const section=this.content.querySelector('.pv-context-savings-values');
+            if(section)this.updateContextSavings(section,this.e.archive(session),session,memory);
+        }
     }
     async render(snapshot=null) {
         const stamp=++this.renderId;this.applyTheme();
         this.rememberView();this.content.dataset.ready='false';
         this.content.dataset.view=this.tab;
+        if(this.tab!=='memory')this.memorySelectionTools.hidden=true;
         this.content.scrollTop=0;
         this.panel.querySelectorAll('[data-tab]').forEach(b=>b.setAttribute('aria-current',b.dataset.tab===this.tab?'page':'false'));
         this.content.replaceChildren(el('p',{class:'pv-muted'},'Загрузка архива…'));
         let session;try{session=this.e.session();}catch(error){
+            this.memorySelectionTools.hidden=true;
             if(errorMeta(error).reason!=='no-chat')this.issue(error,{code:'MEM-001',stage:'chat'});
             this.renderSession=null;
             this.lastMemory=null;this.viewState=null;this.sourceRanges=null;
@@ -426,6 +448,53 @@ export class UI {
         if(enabled){const warning=el('p',{class:'pv-muted pv-macro-status'},'Проверка макроса в используемом пресете…');section.append(warning);this.macroNote(warning,pill,position);}
         return section;
     }
+    contextSavingsView(archive,session){
+        const section=el('section',{class:'pv-context-savings','aria-label':'Оценка сжатия памяти'});
+        const values=el('div',{class:'pv-context-savings-values','aria-live':'polite'});
+        values.append(el('p',{class:'pv-muted'},'Подсчёт токенов…'));
+        section.append(el('h4',{},'Оценка сжатия памяти'),values);
+        this.updateContextSavings(values,archive,session,this.lastMemory);
+        return section;
+    }
+    async updateContextSavings(section,archive,session,memory){
+        const request=this.contextSavingsRequest=(this.contextSavingsRequest??0)+1,revision=archive.revision;
+        this.contextSavings??=new ContextSavings(this.e.host);
+        let result;
+        try{
+            const {position,template}=this.e.settings();
+            result=await this.contextSavings.measure({session,memory,entries:archive.entries,settings:{position,template}});
+        }catch{result={state:'unavailable'};}
+        if(request!==this.contextSavingsRequest||!section.isConnected||this.tab!=='home')return;
+        try{this.e.assert(session);if(this.e.archive(session).revision!==revision)return;}catch{return;}
+        const stamp=JSON.stringify(result);
+        if(section.dataset.result===stamp)return;
+        section.dataset.result=stamp;
+        if(result.state!=='estimate'){
+            section.replaceChildren(el('p',{class:'pv-muted'},result.state==='empty'?'Активная память пуста.':'Нет сопоставимого текста исходных сообщений в этом чате.'));
+            return;
+        }
+        const tokens=n=>`≈ ${n.toLocaleString('ru-RU')} токенов`;
+        const pair=(label,value)=>{const line=el('div',{class:'pv-context-savings-pair'});line.append(el('span',{},label),el('strong',{},value));return line;};
+        const nodes=[pair('Исходная история',tokens(result.before)),pair('Активная память',tokens(result.after))];
+        if(result.ratio!==null){
+            const percent=Math.abs(result.percent).toLocaleString('ru-RU',{maximumFractionDigits:1});
+            const meter=el('div',{class:'pv-context-savings-bar',role:'meter','aria-label':'Доля активной памяти','aria-valuemin':'0','aria-valuemax':'100','aria-valuenow':String(Math.round(result.ratio*100))});
+            const fill=el('span');fill.style.width=`${result.ratio*100}%`;meter.append(fill);
+            const label=result.saved>0?'Сжатие':result.saved<0?'Увеличение объёма':'Изменение объёма';
+            const change=result.saved===0?'0%':`≈ ${percent}% · ${Math.abs(result.saved).toLocaleString('ru-RU')} токенов`;
+            nodes.push(meter,pair(label,change));
+        }
+        const delivery=({
+            disabled:'Передача памяти выключена.',
+            blocked:'Передача памяти заблокирована.',
+            'macro-missing':'Во включённых текстах пресета {{memory_echo}} не найден.',
+            'macro-unknown':'Наличие {{memory_echo}} в запросе пока неизвестно.',
+            automatic:'В оценке учтён шаблон автоматической вставки.',
+        })[result.delivery];
+        const method=result.fallback?'Токены оценены по длине текста. ':'';
+        nodes.push(el('p',{class:'pv-muted'},method+(delivery?delivery+' ':'')+'Фактический состав запроса определяется при отправке.'));
+        section.replaceChildren(...nodes);
+    }
     home(archive,session) {
         const home=el('div',{class:'pv-home'}),state=el('section',{class:'pv-home-state'}),counts=el('div',{class:'pv-home-counts'});
         const quick=el('section',{class:'pv-home-quick'}),actions=el('div',{class:'pv-home-actions'});
@@ -440,7 +509,7 @@ export class UI {
             const tile=button('',()=>{this.archiveTab=type;this.archiveFilter='all';this.archiveSearch='';this.go('archive',true);});
             tile.classList.add('pv-creation-card');tile.append(outlineIcon(icon),el('span',{},title));actions.append(tile);
         }
-        state.append(el('h3',{},'Состояние памяти'),counts);quick.append(el('h3',{},'Быстрые действия'),actions);
+        state.append(el('h3',{},'Состояние памяти'),counts,this.contextSavingsView(archive,session));quick.append(el('h3',{},'Быстрые действия'),actions);
         contents.append(el('h3',{},'Содержание'),this.contentsList(entries,archive.entries,session));
         home.append(state,quick,contents);this.content.append(home);
     }
@@ -485,56 +554,99 @@ export class UI {
         const tools=el('div',{class:'pv-archive-tools'}),search=el('input',{type:'search',value:this.archiveSearch,'aria-label':'Поиск воспоминаний',placeholder:'Название или текст…'});
         const filter=el('select',{'aria-label':'Фильтр архива'});for(const [value,title]of [['all','Все'],['active','Активные'],['inactive','Неактивные']])filter.append(el('option',{value},title));filter.value=this.archiveFilter;
         const results=el('div',{class:'pv-archive-results','aria-live':'polite'});
-        const update=()=>{if(results.isConnected)this.archiveResults(archive,results);};
+        const type=this.archiveTab,selection=el('div');
+        const paintSelection=(preservePosition=false)=>{
+            if(type==='volume')return;
+            const before=results.getBoundingClientRect().top;
+            selection.replaceChildren(this.assemblySelection(archive,type,()=>this.render())??el('p',{class:'pv-muted pv-archive-hint'},type==='summary'?'Отметьте главы флажками, чтобы создать часть.':'Отметьте части флажками, чтобы создать том.'));
+            // Keep the results stationary when the archive assembly controls grow or shrink.
+            if(preservePosition)this.content.scrollTop+=results.getBoundingClientRect().top-before;
+        };
+        const update=()=>{if(results.isConnected)this.archiveResults(archive,results,()=>paintSelection(true));};
         search.oninput=()=>{this.archiveSearch=search.value;clearTimeout(this.searchTimer);this.searchTimer=setTimeout(update,150);};
         filter.onchange=()=>{this.archiveFilter=filter.value;update();};
         tools.append(field('Поиск',search),field('Показывать записи',filter));
         const help=el('details',{class:'pv-archive-help'});help.append(el('summary',{},'Об активности записей'),el('p',{class:'pv-muted'},'Активные — записи в фактически сформированном блоке памяти. Сохранение в архиве само по себе не включает внедрение.'));
-        this.content.append(tools,help);
-        if(this.archiveTab!=='volume') {
-            const type=this.archiveTab,target=type==='summary'?'arc':'volume',key=type==='summary'?'chosen':'chaptersChosen',manual=type==='summary'?'arcOrderManual':'volumeOrderManual';
-            this[key]=this[key].filter(id=>archive.entries.some(e=>e.id===id&&e.type===type));
-            if(!this[key].length){this[manual]=false;this.content.append(el('p',{class:'pv-muted pv-archive-hint'},type==='summary'?'Отметьте главы флажками, чтобы создать часть.':'Отметьте части флажками, чтобы создать том.'));}
-            else {
-                const selected=this[key].map(id=>archive.entries.find(e=>e.id===id)),ordered=this.e.orderEntries(selected);
-                if(!this[manual])this[key]=ordered.entries.map(e=>e.id);
-                const chosen=el('div',{class:'pv-arc-selection','data-target-level':target});chosen.append(el('strong',{},`${type==='summary'?'Глав':'Частей'} выбрано: ${this[key].length}`),el('small',{},this[manual]?'Ручной порядок. Модель получит записи в показанной последовательности.':'Порядок по исходным сообщениям. Стрелками можно изменить его вручную.'));
-                this[key].forEach((id,i)=>{
-                    const e=archive.entries.find(x=>x.id===id);
-                    const up=button('↑',()=>{this[manual]=true;[this[key][i-1],this[key][i]]=[id,this[key][i-1]];this.render();});up.setAttribute('aria-label','Поднять');up.disabled=i===0;
-                    const down=button('↓',()=>{this[manual]=true;[this[key][i+1],this[key][i]]=[id,this[key][i+1]];this.render();});down.setAttribute('aria-label','Опустить');down.disabled=i===this[key].length-1;
-                    const range=this.sourceRanges.get(id),location=range?` · Сообщения ${range.start+1}–${range.end+1}`:'';
-                    const line=row(el('span',{},`${i+1}. ${entryDisplayTitle(e,archive.entries)}${location}`),up,down);line.dataset.selectedId=id;chosen.append(line);
-                });
-                const total=el('small',{class:'pv-selection-tokens'},'Подсчёт токенов выбранных записей…');chosen.append(total);this.e.host.count(this[key].map(id=>archive.entries.find(e=>e.id===id).text).join('\n\n')).then(n=>total.textContent=`Выбрано ≈${n} токенов`).catch(()=>total.textContent='Не удалось посчитать токены');
-                for(const warning of ordered.warnings)chosen.append(el('p',{class:'pv-warning'},warning));
-                const linked=archive.entries.filter(e=>e.type===target&&childrenIds(e).some(id=>this[key].includes(id)));
-                if(linked.length)chosen.append(el('p',{class:'pv-warning'},`Уже входят в ${target==='arc'?'части':'тома'}: ${linked.map(e=>entryDisplayTitle(e,archive.entries)).join('; ')}. Проверьте состав перед объединением.`));
-                const generate=button(`Создать ${target==='arc'?'часть':'том'}`,()=>this.act(()=>{const session=this.e.session(),ids=[...this[key]];return this.generating(()=>{this.e.assert(session);return target==='arc'?this.e.generateArc(ids):this.e.generateVolume(ids);},{type:target});}),true);generate.disabled=this[key].length<2;
-                chosen.append(row(generate,button('По исходным сообщениям',()=>{this[manual]=false;this.render();}),button('Снять выбор',()=>{this[key]=[];this[manual]=false;this.render();})));
-                this.content.append(chosen);
+        this.content.append(tools,help,selection,results);
+        paintSelection();update();
+    }
+    assemblySelection(archive,type,onChange,{count=true,beforeGenerate}={}) {
+        const target=type==='summary'?'arc':'volume',key=SELECTION_KEYS[type],manual=type==='summary'?'arcOrderManual':'volumeOrderManual';
+        const byId=new Map(archive.entries.filter(entry=>entry.type===type).map(entry=>[entry.id,entry]));
+        this[key]=this[key].filter(id=>byId.has(id));
+        if(!this[key].length){
+            this[manual]=false;
+            return null;
+        }
+        const ordered=this.e.orderEntries(this[key].map(id=>byId.get(id)));
+        if(!this[manual])this[key]=ordered.entries.map(entry=>entry.id);
+        const session=this.renderSession;
+        const chosen=el('div',{class:'pv-arc-selection','data-target-level':target});
+        const title=count?`${type==='summary'?'Глав':'Частей'} выбрано: ${this[key].length}`:LEVELS[type].plural;
+        chosen.append(el('strong',{},title),el('small',{},this[manual]?'Ручной порядок. Модель получит записи в показанной последовательности.':'Порядок по исходным сообщениям. Стрелками можно изменить его вручную.'));
+        this[key].forEach((id,i)=>{
+            const move=step=>{
+                this[manual]=true;
+                [this[key][i+step],this[key][i]]=[id,this[key][i+step]];
+                onChange();
+            };
+            const up=button('↑',()=>move(-1));up.setAttribute('aria-label','Поднять');up.disabled=i===0;
+            const down=button('↓',()=>move(1));down.setAttribute('aria-label','Опустить');down.disabled=i===this[key].length-1;
+            const range=this.sourceRanges.get(id),location=range?` · Сообщения ${range.start+1}–${range.end+1}`:'';
+            const line=row(el('span',{},`${i+1}. ${entryDisplayTitle(byId.get(id),archive.entries)}${location}`),up,down);line.dataset.selectedId=id;chosen.append(line);
+        });
+        const total=el('small',{class:'pv-selection-tokens'},'Подсчёт токенов выбранных записей…');chosen.append(total);this.e.host.count(this[key].map(id=>selectedMemoryText(byId.get(id))).join('\n\n')).then(n=>total.textContent=`Выбрано ≈${n} токенов`).catch(()=>total.textContent='Не удалось посчитать токены');
+        for(const warning of ordered.warnings)chosen.append(el('p',{class:'pv-warning'},warning));
+        const linked=archive.entries.filter(e=>e.type===target&&childrenIds(e).some(id=>this[key].includes(id)));
+        if(linked.length)chosen.append(el('p',{class:'pv-warning'},`Уже входят в ${target==='arc'?'части':'тома'}: ${linked.map(e=>entryDisplayTitle(e,archive.entries)).join('; ')}. Проверьте состав перед объединением.`));
+        const generate=button(`Создать ${target==='arc'?'часть':'том'}`,()=>this.act(()=>{
+            this.e.assert(session);
+            const ids=[...this[key]];
+            beforeGenerate?.();
+            return this.generating(()=>{this.e.assert(session);return target==='arc'?this.e.generateArc(ids):this.e.generateVolume(ids);},{type:target});
+        }),true);
+        generate.disabled=this[key].length<2;
+        chosen.append(row(generate,button('По исходным сообщениям',()=>{this[manual]=false;onChange();}),button('Снять выбор',()=>{this[key]=[];this[manual]=false;onChange();})));
+        return chosen;
+    }
+    setEntrySelected(entry,selected) {
+        const key=SELECTION_KEYS[entry.type];
+        if(selected&&!this[key].includes(entry.id))this[key].push(entry.id);
+        if(!selected){
+            this[key]=this[key].filter(id=>id!==entry.id);
+            if(!this[key].length){
+                if(entry.type==='summary')this.arcOrderManual=false;
+                if(entry.type==='arc')this.volumeOrderManual=false;
             }
         }
-        this.content.append(results);this.archiveResults(archive,results);
     }
-    archiveResults(archive,results) {
+    archiveResults(archive,results,onSelect) {
         const ordered=this.e.orderEntries(chronological(archive.entries.filter(e=>e.type===this.archiveTab)));
         const entries=filterArchive(ordered.entries,this.viewState,this.archiveFilter,this.archiveSearch,archive.entries);
         results.replaceChildren(el('small',{},`Найдено: ${entries.length}`));
         for(const warning of ordered.warnings)results.append(el('p',{class:'pv-warning'},warning));
         if(!entries.length)results.append(el('p',{class:'pv-empty'},archive.entries.length?'Нет записей, подходящих под поиск и фильтр.':'Здесь появятся подтверждённые воспоминания.'));
-        for(const e of entries)results.append(this.entryCard(e,archive));
+        for(const e of entries)results.append(this.entryCard(e,archive,false,onSelect));
     }
-    entryCard(e,archive,activeView=false) {
+    entryCard(e,archive,activeView=false,onSelect) {
         const session=this.e.session();
         const state=this.viewState.byId.get(e.id),card=el('article',{class:'pv-record pv-entry-card '+(activeView?'pv-memory-card':'pv-archive-row'),'data-entry-id':e.id,'data-memory-state':state.kind}),main=el('div',{class:'pv-entry-main'}),top=el('div',{class:'pv-record-top'});
-        const heading=el('div',{class:'pv-entry-title'});
+        const heading=el('div',{class:'pv-entry-title'}),display=entryDisplayTitle(e,archive.entries);
+        const initialSelection=this[SELECTION_KEYS[e.type]].includes(e.id);
+        let selectionStatus;
         if(!activeView&&e.type!=='volume') {
-            const key=e.type==='summary'?'chosen':'chaptersChosen',target=e.type==='summary'?'части':'тома';
-            const check=el('input',{type:'checkbox',checked:this[key].includes(e.id),'aria-label':`Выбрать для ${target}: ${entryDisplayTitle(e,archive.entries)}`});
-            check.onchange=()=>{if(check.checked&&!this[key].includes(e.id))this[key].push(e.id);else if(!check.checked)this[key]=this[key].filter(id=>id!==e.id);this.render();};const hit=el('label',{class:'pv-record-select'});hit.append(check);top.append(hit);
+            const target=e.type==='summary'?'части':'тома';
+            selectionStatus=el('span',{class:'pv-selection-status'},e.type==='summary'?'Выбрана для части':'Выбрана для тома');
+            selectionStatus.hidden=!initialSelection;
+            const check=el('input',{type:'checkbox',checked:initialSelection,'aria-label':`Выбрать для ${target}: ${display}`});
+            check.onchange=()=>{
+                this.setEntrySelected(e,check.checked);
+                onSelect();
+                selectionStatus.hidden=!check.checked;
+            };
+            const hit=el('label',{class:'pv-record-select'});hit.append(check);top.append(hit);
         }
-        const display=entryDisplayTitle(e,archive.entries),number=display.match(/^(?:Глава|Часть|Том)\s*№\s*\d+/i)?.[0]??display,subtitle=display.slice(number.length).replace(/^\s*[—–\-:·]?\s*/,'');
+        const number=display.match(/^(?:Глава|Часть|Том)\s*№\s*\d+/i)?.[0]??display,subtitle=display.slice(number.length).replace(/^\s*[—–\-:·]?\s*/,'');
         const mark=el('div',{class:'pv-record-mark','aria-hidden':'true'});mark.append(el('i',{class:'fa-solid '+LEVELS[e.type].icon}));
         // Membership is independent of activation; the engine's covering list
         // still exclusively controls suppression and activation availability.
@@ -543,7 +655,26 @@ export class UI {
         const glyph=el('i',{class:'fa-solid '+(state.kind==='active'?'fa-circle':'fa-circle-dot'),'aria-hidden':'true'});badge.prepend(glyph);
         heading.append(el('h4',{},number),badge);main.append(heading);if(subtitle)main.append(el('p',{class:'pv-record-subtitle'},subtitle));top.append(mark,main);card.append(top);
         if(parents.length){const links=el('div',{class:'pv-entry-links'});for(const parent of parents){const link=iconButton(relationLabel(parent,archive.entries),()=>this.editEntry(parent,false),'fa-link');link.className='pv-memory-status pv-memory-arc';links.append(link);}main.append(links);}
-        if(state.selectedForArc||state.selectedForVolume)heading.append(el('span',{class:'pv-selection-status'},state.selectedForArc?'Выбрана для части':'Выбрана для тома'));
+        if(selectionStatus)heading.append(selectionStatus);
+        if(activeView){
+            const toggleBookmark=()=>{
+                this.e.assert(session);
+                const selected=!this[SELECTION_KEYS[e.type]].includes(e.id);
+                this.setEntrySelected(e,selected);
+                bookmark.setAttribute('aria-checked',String(selected));
+                this.updateMemorySelection();
+            };
+            const bookmark=button('',toggleBookmark);
+            bookmark.className='pv-memory-bookmark';
+            bookmark.setAttribute('role','checkbox');
+            bookmark.setAttribute('aria-label',display);
+            bookmark.setAttribute('aria-checked',String(initialSelection));
+            bookmark.append(outlineIcon('bookmark'));
+            top.append(bookmark);
+            card.addEventListener('click',guardAction(event=>{
+                if(this.memorySelecting&&!event.target.closest('button,a,input,label,select,textarea,summary'))toggleBookmark();
+            },{stage:'handler',operation:'ui',severity:'warning'}));
+        }
         const range=this.sourceRanges?.get(e.id),location=range?`${range.historical?'Исторические сообщения':'Сообщения'} ${range.start+1}–${range.end+1}`:'Порядок источников требует проверки';
         const status=e.type==='summary'?`${location} · ${e.sources.length} шт.`:`${location} · ${e.type==='arc'?'Глав':'Частей'}: ${childrenIds(e).length}`;
         const output=this.recordCompression(e)?.values?.after,metadata=el('small',{class:'pv-entry-meta'},`${status} · Версия ${e.version} · ${output===undefined?'Статистика недоступна':'≈ '+output.toLocaleString('ru-RU')+' токенов'}`);main.append(metadata);
@@ -609,8 +740,9 @@ export class UI {
     }
     async regenerateEntry(e) {
         const session=this.e.session();
-        if(e.type==='volume'){const ids=[...e.chapterIds];return this.generating(()=>{this.e.assert(session);return this.e.generateVolume(ids,{replaceId:e.id});},{type:'volume'});}
-        if(e.type==='arc'){const ids=[...e.summaryIds];return this.generating(()=>{this.e.assert(session);return this.e.generateArc(ids,{replaceId:e.id});},{type:'arc'});}
+        const options={replaceId:e.id,replaceVersion:e.version};
+        if(e.type==='volume'){const ids=[...e.chapterIds];return this.generating(()=>{this.e.assert(session);return this.e.generateVolume(ids,options);},{type:'volume'});}
+        if(e.type==='arc'){const ids=[...e.summaryIds];return this.generating(()=>{this.e.assert(session);return this.e.generateArc(ids,options);},{type:'arc'});}
         const {id,version}=e;
         return this.generating(()=>this.e.regenerateChapter(id,{session,version}),{type:'summary'});
     }
@@ -634,6 +766,10 @@ export class UI {
     }
     async memoryView(archive,stamp) {
         const memory=this.lastMemory,state=this.viewState;if(stamp!==this.renderId)return;
+        const entryIds=new Set(archive.entries.map(entry=>entry.id));
+        for(const key of Object.values(SELECTION_KEYS))this[key]=this[key].filter(id=>entryIds.has(id));
+        this.memorySelectionTools.hidden=!entryIds.size;
+        this.updateMemorySelection();
         this.content.append(this.memoryUsage(memory));
         for(const warning of memory.orderWarnings??[])this.content.append(el('p',{class:'pv-warning'},warning));
         const quick=row(iconButton('Посмотреть Memory Echo',()=>this.textDialog('Сформированный блок Memory Echo',memory.text||'Блок памяти пуст.'),'fa-book-open'),iconButton('Скопировать',()=>this.act(()=>copy(memory.text||'')),'fa-copy'),iconButton('Обновить',()=>this.act(()=>this.e.refreshMemory()),'fa-rotate'));quick.classList.add('pv-memory-quick');this.content.append(quick);
@@ -652,6 +788,45 @@ export class UI {
             if(!entries.length)section.append(el('p',{class:'pv-muted'},name==='current'?'В передаваемом блоке нет активных записей.':'Отдельных архивных записей нет.'));
             for(const entry of entries)section.append(nodeFor(entry));this.content.append(section);
         }
+    }
+    updateMemorySelection() {
+        const selected=this.chosen.length+this.chaptersChosen.length+this.volumesChosen.length;
+        this.content.dataset.selecting=String(this.memorySelecting);
+        this.memorySelectionToggle.setAttribute('aria-pressed',String(this.memorySelecting));
+        this.memorySelectionCount.hidden=!this.memorySelecting;
+        this.memorySelectionCount.disabled=!selected;
+        this.memorySelectionCount.textContent=`Выбрано: ${selected}`;
+    }
+    showMemorySelection() {
+        const session=this.renderSession;
+        this.e.assert(session);
+        const archive=this.e.archive(session),{dialog,body}=this.makeDialog('Выбранные записи',true);
+        const close=()=>dialog.close();
+        const update=()=>{
+            body.replaceChildren();
+            for(const type of ['summary','arc']){
+                const section=this.assemblySelection(archive,type,update,{count:false,beforeGenerate:close});
+                if(section)body.append(section);
+            }
+            if(this.volumesChosen.length){
+                const list=el('ul');
+                for(const entry of archive.entries.filter(entry=>this.volumesChosen.includes(entry.id)))list.append(el('li',{},entryDisplayTitle(entry,archive.entries)));
+                body.append(el('strong',{},'Тома'),list);
+            }
+            const ids=new Set([...this.chosen,...this.chaptersChosen,...this.volumesChosen]);
+            for(const bookmark of this.content.querySelectorAll('.pv-memory-bookmark')){
+                bookmark.setAttribute('aria-checked',String(ids.has(bookmark.closest('[data-entry-id]').dataset.entryId)));
+            }
+            this.updateMemorySelection();
+            if(!ids.size){close();return;}
+            body.append(button('Снять весь выбор',()=>{
+                this.chosen=[];this.chaptersChosen=[];this.volumesChosen=[];this.arcOrderManual=false;this.volumeOrderManual=false;
+                update();
+            }));
+        };
+        dialog.onclose=()=>dialog.remove();
+        dialog.showModal();
+        update();
     }
     async confirmPromptDrafts(types,action){
         this.rememberView();
@@ -1020,10 +1195,87 @@ export class UI {
         });
         return this.generationView.generate(fn,options);
     }
+    summaryEditor({text,translation:initial,session,entryId,version,type,editable,canTranslate=()=>true,onUpdate=()=>{}}) {
+        const element=el('div',{class:'pv-summary-editor'});
+        const english=el('textarea',{'aria-label':'Английский перевод'});english.readOnly=true;
+        const sourceField=field(editable?'Текст — можно отредактировать':'Текст',text),englishField=field('English',english);
+        const originalTab=button('Оригинал',()=>show('original')),englishTab=button('English',()=>show('en'));
+        const tabs=row(originalTab,englishTab);tabs.classList.add('pv-summary-tabs');tabs.setAttribute('role','group');tabs.setAttribute('aria-label','Язык сводки');
+        const note=el('p',{class:'pv-muted'}),metrics=el('p',{class:'pv-muted'}),status=el('p',{role:'status'});
+        let baseline=text.value,original=text.value,translation=initial&&{...initial};
+        let view=translation?.language==='en'&&currentTranslation({text:original,translation})?'en':'original';
+        let locked=false,running=false,closed=false,tokenTimer,tokenEpoch=0,cancellation=false;
+        const translate=button('Перевести на английский',async()=>{
+            if(running){cancellation=true;this.e.cancel();return;}
+            if(translate.disabled||closed)return;
+            running=true;cancellation=false;status.textContent='Перевожу актуальный текст сводки…';paint();onUpdate();
+            const source=sourceText();
+            try{
+                const result=await this.e.translateSummary(source,{session,entryId,version,type});
+                if(closed||cancellation||!element.isConnected||source!==sourceText())return;
+                if(result){translation={...result};status.textContent='Перевод готов. Выберите язык перед сохранением.';}
+                else status.textContent='Текст уже на английском или перевод совпадает с оригиналом.';
+            }catch(error){
+                if(!closed)status.textContent=cancellation?'Перевод отменён.':
+                    errorMeta(error).code==='GEN-007'?'Перевод не завершён. Исходный текст сохранён.':this.issue(error,{severity:'warning'});
+            }finally{
+                running=false;paint();onUpdate();
+                if(!closed)recount();
+            }
+        });
+        const sourceText=()=>text.value===baseline?original:text.value;
+        const fresh=()=>currentTranslation({text:sourceText(),translation});
+        function show(which){view=which;paint();onUpdate();}
+        function paint(){
+            const language=originalLanguage(sourceText());
+            originalTab.textContent=language==='ru'?'Русский':language==='en'?'English':'Оригинал';
+            originalTab.setAttribute('aria-pressed',String(view==='original'));englishTab.setAttribute('aria-pressed',String(view==='en'));
+            originalTab.disabled=englishTab.disabled=locked||running;
+            tabs.hidden=!translation;
+            sourceField.hidden=view==='en';englishField.hidden=view!=='en';
+            if(english.value!==translation?.text)english.value=translation?.text??'';
+            text.readOnly=!editable||locked||running;
+            note.textContent=translation&&!fresh()?'Оригинал изменился. Обновите перевод или сохраните оригинал для памяти.':'';
+            translate.hidden=!editable||language==='en'&&!running;
+            translate.disabled=!running&&(locked||!sourceText().trim()||!canTranslate());
+            translate.textContent=running?'Отменить перевод':translation?'Обновить английский перевод':'Перевести на английский';
+        }
+        const recount=()=>{
+            clearTimeout(tokenTimer);
+            const epoch=++tokenEpoch,source=sourceText(),other=translation?.text,valid=fresh();
+            metrics.textContent='';
+            if(!source.trim())return;
+            tokenTimer=setTimeout(async()=>{
+                try{
+                    const {counts:[a,b],fallback}=await countRoleTexts(this.e.host,other?[source,other]:[source],{timeout:this.e.policy().tokensTimeout});
+                    if(closed||epoch!==tokenEpoch||!element.isConnected)return;
+                    this.e.assert(session);
+                    const n=x=>x.toLocaleString('ru-RU',{maximumFractionDigits:1});
+                    const first=originalTab.textContent;
+                    const delta=a-b;
+                    const difference=!valid||b===undefined?'':delta===0?' · Разницы нет':
+                        ` · ${delta>0?'Экономия':'Увеличение'} ≈ ${n(Math.abs(delta))} токенов${a>0?` (${n(100*Math.abs(delta)/a)}%)`:''}`;
+                    metrics.textContent=`${first}: ≈ ${n(a)} токенов${b===undefined?'':` · English: ≈ ${n(b)} токенов`}${difference}${fallback?' · Приблизительная оценка':''}`;
+                }catch{}
+            },220);
+        };
+        text.addEventListener('input',()=>{paint();recount();onUpdate();});
+        element.append(tabs,sourceField,englishField,note,metrics,translate,status);
+        paint();recount();
+        return {
+            element,sourceText,currentText:()=>view==='en'?english.value:sourceText(),
+            get running(){return running;},
+            get language(){return view==='en'&&fresh()?'en':'original';},
+            value:()=>translation?{...translation,language:view==='en'&&fresh()?'en':'original'}:undefined,
+            lock(value){locked=value;paint();},
+            replace(value){text.value=value;baseline=text.value;original=value;view='original';translation=undefined;status.textContent='';paint();recount();},
+            close:()=>{closed=true;tokenEpoch++;clearTimeout(tokenTimer);if(running)this.e.cancel();},
+        };
+    }
     preview(draft) {
         return new Promise(resolve=>{
-        const replacement=draft.type==='summary'&&!!draft.replaceId;
-        const heading=replacement?`Перегенерация главы №${draft.chapterNumber}`:draft.restoreNumber!=null?`Воссоздание главы №${draft.restoreNumber}`:`Предварительный просмотр ${LEVELS[draft.type].genitive}`;
+        const replacement=!!draft.replaceId;
+        const heading=replacement?`Перегенерация ${LEVELS[draft.type].genitive}${draft.type==='summary'?` №${draft.chapterNumber}`:''}`:draft.restoreNumber!=null?`Воссоздание главы №${draft.restoreNumber}`:`Предварительный просмотр ${LEVELS[draft.type].genitive}`;
         const {dialog,body}=this.makeDialog(heading,true);this.editor=dialog;
         if(replacement){
             const index=hierarchyIndex(this.e.archive(draft.session).entries),entry=index.byId.get(draft.replaceId);
@@ -1031,18 +1283,41 @@ export class UI {
         }
         if(draft.ambiguousChapterSlot)body.append(el('p',{class:'pv-warning'},`Порядок относительно других глав неоднозначен. Сохранение подтвердит прежний номер ${draft.restoreNumber}.`));
         const title=el('input',{value:draft.title,'aria-label':'Название воспоминания'}),text=el('textarea',{'aria-label':'Текст воспоминания'},draft.text);
-        body.append(field('Название',title),field('Текст — можно отредактировать перед сохранением',text));
+        const newer=el('div'),older=el('div'),scroll={old:0,new:0};let version='new';
+        const incomplete=()=>draft.truncated||draft.interrupted||draft.synthesisFailed;
+        const editor=this.summaryEditor({text,session:draft.session,type:draft.type,entryId:draft.replaceId,version:draft.replaceVersion,editable:true,
+            canTranslate:()=>!incomplete()&&!draft.commitId,onUpdate:()=>update()});
+        newer.append(field('Название',title),editor.element);
+        let originalEditor;
+        if(replacement){
+            const original=draft.original??this.e.archive(draft.session).entries.find(e=>e.id===draft.replaceId);
+            if(original){
+                originalEditor=this.summaryEditor({text:el('textarea',{'aria-label':'Текст старой сводки'},original.text),
+                    translation:original.translation,session:draft.session,editable:false});
+                older.append(el('p',{class:'pv-muted'},original.title),originalEditor.element);
+            }
+        }
+        const showVersion=which=>{scroll[version]=body.scrollTop;version=which;update();body.scrollTop=scroll[version];};
+        const oldTab=button('Старая сводка',()=>showVersion('old')),newTab=button('Новая сводка',()=>showVersion('new'));
+        const versions=row(oldTab,newTab);versions.classList.add('pv-summary-tabs');versions.setAttribute('role','group');versions.setAttribute('aria-label','Версия сводки');versions.hidden=!originalEditor;
+        body.append(versions,older,newer);
         const warning=el('p',{class:'pv-warning',role:'status'}),coverage=el('p',{role:'status'});
         const notice=el('p',{role:'status'});body.prepend(warning,coverage);body.append(notice);let saving=false,generating=false,finished=false;
         const owned=()=>this.generationView?.job?.draft===draft?this.generationView.job:null;const previewJob=owned();if(previewJob)previewJob.previewStatus=notice;
-        const finish=()=>{if(finished)return;finished=true;dialog.remove();if(this.editor===dialog)this.editor=null;resolve(dialog.savedEntry??null);};
+        const finish=()=>{if(finished)return;finished=true;editor.close();originalEditor?.close();dialog.remove();if(this.editor===dialog)this.editor=null;resolve(dialog.savedEntry??null);};
         const minimize=button('−',()=>{const job=owned();if(job)this.generationView.minimize(job);});minimize.className='pv-icon';minimize.setAttribute('aria-label','Свернуть окно воспоминания');dialog.querySelector('.pv-header button').before(minimize);
         const update=()=>{
+            const old=version==='old',busy=saving||generating||editor.running;
+            older.hidden=!old;newer.hidden=old;
+            oldTab.setAttribute('aria-pressed',String(old));newTab.setAttribute('aria-pressed',String(!old));
+            oldTab.disabled=newTab.disabled=busy||!!draft.commitId;
+            title.readOnly=replacement||busy||!!draft.commitId;
+            editor.lock(saving||generating||!!draft.commitId);
             const reason={length:'Модель достигла выходного лимита.',timeout:'Сервер не ответил вовремя.',error:'Запрос не завершился.',interrupted:'Модель или подключение прервали ответ.','stop-sequence':'Модель остановилась на стоп-последовательности.','no-progress':'Продолжение повторило уже полученный текст.'}[draft.finish];
             warning.textContent=[draft.truncated?['Генерация завершилась не полностью. Проверьте результат перед сохранением.',reason,'Полученный текст доступен в черновике.'].filter(Boolean).join(' '):'',
                 draft.synthesisFailed?'Автоматическое объединение не завершилось. Черновик содержит промежуточные сводки в порядке событий.':'',
                 draft.reasoningAmbiguous?'Проверьте разметку рассуждений в ответе.':''].filter(Boolean).join(' ');
-            warning.hidden=!warning.textContent;
+            warning.hidden=old||!warning.textContent;
             const findings=draft.coverage?.missing??[],status=draft.coverage?.status,edited=editorDisplay(draft.text)!==text.value;
             const positions=findings.slice(0,4).map(item=>`№${item.position} (${OMISSION_KINDS[item.kind]})`).join(', ');
             const coverageText=status==='possible-omission'?`Сводка могла пропустить часть исходных событий. Рекомендуется проверить её полноту. ${draft.type==='summary'?'Сообщения':'Исходные записи'} ${positions}.`:
@@ -1050,33 +1325,40 @@ export class UI {
                 status==='no-omissions-found'?'Автоматическая проверка не обнаружила значимых пропусков.':'';
             coverage.className=['possible-omission','unavailable'].includes(status)?'pv-warning':'pv-muted';
             coverage.textContent=coverageText+(coverageText&&edited?' Проверка относилась к версии до правок.':'');
-            coverage.hidden=!coverage.textContent;
-            save.textContent=draft.commitId?'Повторить проверку сохранения':draft.truncated?(replacement?'Заменить неполной сводкой':'Сохранить неполный текст'):replacement?'Заменить сводку':draft.restoreNumber!=null?`Сохранить главу №${draft.restoreNumber}`:'Сохранить';
-            save.disabled=saving||generating;regen.disabled=saving||generating||!!draft.commitId;
-            more.hidden=!draft.truncated||!draft.generationBatch;more.disabled=regen.disabled;
+            coverage.hidden=old||!coverage.textContent;
+            const chosen=editor.language==='en'?' · English':editor.value()?' · Оригинал':'';
+            save.textContent=draft.commitId?'Повторить проверку сохранения':replacement?'Заменить сводку'+chosen:
+                draft.truncated?'Сохранить неполный текст':draft.restoreNumber!=null?`Сохранить главу №${draft.restoreNumber}`+chosen:'Сохранить'+chosen;
+            save.hidden=old;
+            save.disabled=busy||replacement&&incomplete();
+            leave.hidden=!replacement||!!draft.commitId;
+            leave.disabled=busy;
+            regen.hidden=old;regen.disabled=busy||!!draft.commitId;
+            more.hidden=old||!draft.truncated||!draft.generationBatch;more.disabled=regen.disabled;
         };
         const save=button('Сохранить',async()=>{
-            if(saving||generating)return;
+            if(save.disabled||save.hidden)return;
             saving=true;update();const job=owned();if(job){job.previewError='';job.previewSaving=true;this.generationView.paint(job);}
-            try{const saved=await this.e.saveDraft(draft,{title:title.value,text:text.value});await this.episodeSaved(draft);dialog.savedEntry=saved;if(dialog.open)dialog.close();else finish();this.postSaveRefresh();this.showNotice('Воспоминание сохранено.');}
+            try{const saved=await this.e.saveDraft(draft,{title:title.value,text:editor.sourceText(),translation:editor.value()});await this.episodeSaved(draft);dialog.savedEntry=saved;if(dialog.open)dialog.close();else finish();this.postSaveRefresh();this.showNotice('Воспоминание сохранено.');}
             catch(error){notice.textContent=this.issue(error,{severity:'error'});if(job)job.previewError=notice.textContent;}
             finally{saving=false;update();if(job){job.previewSaving=false;this.generationView.paint(job);}}
         },true);
         const generate=async continuation=>{
-            if(saving||generating||draft.commitId)return;
+            if(saving||generating||editor.running||draft.commitId)return;
             generating=true;update();notice.textContent=continuation?'Продолжаю сводку…':'Повторяю генерацию…';
             try{
                 if(!await this.confirmPromptDrafts([draft.type],continuation?'продолжением':'повторной генерацией')||finished)return;
-                if(continuation)await this.e.continueDraft(draft,text.value);else await this.e.regenerate(draft);
-                if(!finished)text.value=draft.text;
+                if(continuation)await this.e.continueDraft(draft,editor.sourceText());else await this.e.regenerate(draft);
+                if(!finished)editor.replace(draft.text);
                 notice.textContent='';
             }catch(error){notice.textContent=this.issue(error,{severity:'error'});}
             finally{generating=false;update();}
         };
         const regen=button('Повторить генерацию',()=>generate(false)),more=button('Продолжить генерацию',()=>generate(true));
-        const actions=row(save,more,regen,button('Скопировать',()=>this.act(()=>copy(text.value))),button('Отменить генерацию',()=>{if(generating)this.e.cancel();}),button('Отмена',()=>{if(saving){minimize.click();return;}if(generating)this.e.cancel();dialog.close();}));
-        if(replacement||draft.restoreNumber!=null)actions.append(this.chapterBackupButton(draft.session));
-        body.append(actions);text.addEventListener('input',update);update();
+        const leave=button('Оставить исходную сводку',()=>dialog.close());
+        const actions=row(save,leave,more,regen,button('Скопировать',()=>this.act(()=>copy((version==='old'?originalEditor:editor).currentText()))),button('Отменить генерацию',()=>{if(generating)this.e.cancel();}),button('Отмена',()=>{if(saving){minimize.click();return;}if(generating)this.e.cancel();dialog.close();}));
+        if(draft.type==='summary'&&(replacement||draft.restoreNumber!=null))actions.append(this.chapterBackupButton(draft.session));
+        body.append(actions);update();
         dialog.oncancel=event=>{if(saving){event.preventDefault();minimize.click();}else if(this.e.busy)this.e.cancel();};dialog.onclose=()=>{if(dialog.pensieveMinimizeClosures){dialog.pensieveMinimizeClosures--;return;}finish();};dialog.showModal();
         });
     }
@@ -1114,25 +1396,51 @@ export class UI {
         const session=this.e.session(),archive=this.e.archive(session);
         return this.openRecordPage(editable?'Редактирование воспоминания':entryDisplayTitle(entry,archive.entries),`entry:${entry.id}:${editable}`,(dialog,body)=>{
         const title=el('input',{value:entry.title,'aria-label':'Название записи'}),text=el('textarea',{'aria-label':'Текст записи'},entry.text);title.readOnly=text.readOnly=!editable;
-        body.append(field('Название',title),field('Текст',text));
+        let saving=false;
+        const editor=this.summaryEditor({text,translation:entry.translation,session,entryId:entry.id,version:entry.version,type:entry.type,editable,onUpdate:()=>updateSave()});
+        dialog.addEventListener('close',editor.close,{once:true});
+        body.append(field('Название',title),editor.element);
         const range=this.sourceRanges?.get(entry.id),details=el('div',{class:'pv-record-info'}),state=this.viewState?.byId.get(entry.id);
         const info=el('p',{class:'pv-muted'},`${range?`${range.historical?'Исторические сообщения':'Сообщения'} ${range.start+1}–${range.end+1}`:'Порядок источников требует проверки'} · Версия ${entry.version}`);details.append(info);
         if(hasDetachedSources(entry))details.append(el('p',{class:'pv-muted'},'Исторический диапазон из резервной копии. Исходники не привязаны к текущему чату.'));
-        this.e.host.count(entry.text).then(n=>info.append(document.createTextNode(` · ≈${n} токенов`))).catch(()=>{});
         if(state)details.append(el('p',{class:'pv-status-note'},[state.label,state.note].filter(Boolean).join(' · ')));body.prepend(details);
-        if(entry.type==='summary')body.append(button('Перегенерировать главу',()=>this.act(()=>this.regenerateEntry(entry))));
+        body.append(button(`Перегенерировать ${{summary:'главу',arc:'часть',volume:'том'}[entry.type]}`,()=>this.act(()=>this.regenerateEntry(entry))));
         if(entry.type!=='summary')body.append(button('Показать содержимое',()=>{this.e.assert(session);this.showContents(entry);}));
         for(const parent of state?.ancestors??[])body.append(button(relationLabel(parent,archive.entries),()=>{this.e.assert(session);this.editEntry(parent,false);}));
         const status=el('p',{role:'status'});body.append(status);
-        if(editable)body.append(button('Сохранить изменения',async()=>{try{this.e.assert(session);await this.e.edit(entry.id,{title:title.value,text:text.value});dialog.close();await this.refresh(true);}catch(error){status.textContent=this.issue(error,{severity:'error'});}},true));
+        const save=button('Сохранить изменения',async()=>{
+            if(save.disabled)return;
+            saving=true;updateSave();
+            try{
+                this.e.assert(session);
+                await this.e.edit(entry.id,{title:title.value,text:editor.sourceText(),translation:editor.value()},{session,version:entry.version});
+                dialog.close();await this.refresh(true);
+            }catch(error){status.textContent=this.issue(error,{severity:'error'});}
+            finally{saving=false;updateSave();}
+        },true);
+        const updateSave=()=>{
+            save.disabled=saving||editor.running;
+            save.textContent='Сохранить изменения'+(editor.language==='en'?' · English':editor.value()?' · Оригинал':'');
+            title.readOnly=!editable||save.disabled;
+            editor.lock(saving);
+        };
+        if(editable)body.append(save);
+        updateSave();
         if(entry.history.length) {
             const versions=el('select',{'aria-label':'Предыдущая версия'});entry.history.forEach((h,i)=>versions.append(el('option',{value:i},`Версия ${h.version} — ${h.title}`)));
-            const historyActions=row(button('Посмотреть версию',()=>{const h=entry.history[Number(versions.value)];this.openRecordPage(`Версия ${h.version}`,`history:${entry.id}:${h.version}`,(historyDialog,historyBody)=>historyBody.append(el('pre',{},h.text),button('Скопировать',()=>copy(h.text)),button('Закрыть',()=>historyDialog.close())));}));
-            if(editable)historyActions.append(button('Восстановить версию',async()=>{if(!await this.confirm('Восстановление версии','Сохранить выбранную предыдущую версию как новую редакцию?',session))return;const h=entry.history[Number(versions.value)];try{this.e.assert(session);await this.e.edit(entry.id,{title:h.title,text:h.text});dialog.close();await this.refresh(true);}catch(error){status.textContent=this.issue(error,{severity:'error'});}}));
+            const historyActions=row(button('Посмотреть версию',()=>{
+                const h=entry.history[Number(versions.value)];
+                this.openRecordPage(`Версия ${h.version}`,`history:${entry.id}:${h.version}`,(historyDialog,historyBody)=>{
+                    const history=this.summaryEditor({text:el('textarea',{'aria-label':'Текст предыдущей версии'},h.text),translation:h.translation,session,editable:false});
+                    historyDialog.addEventListener('close',history.close,{once:true});
+                    historyBody.append(history.element,button('Скопировать',()=>copy(history.currentText())),button('Закрыть',()=>historyDialog.close()));
+                });
+            }));
+            if(editable)historyActions.append(button('Восстановить версию',async()=>{if(!await this.confirm('Восстановление версии','Сохранить выбранную предыдущую версию как новую редакцию?',session))return;const h=entry.history[Number(versions.value)];try{this.e.assert(session);await this.e.edit(entry.id,{title:h.title,text:h.text,translation:h.translation},{session,version:entry.version});dialog.close();await this.refresh(true);}catch(error){status.textContent=this.issue(error,{severity:'error'});}}));
             body.append(field('Предыдущие версии',versions),historyActions);
         }
         if(editable&&entry.needsReview)body.append(button('Проверено — снять отметку',()=>this.act(async()=>{this.e.assert(session);await this.e.change(a=>a.entries.find(e=>e.id===entry.id).needsReview=false);dialog.close();})));
-        body.append(row(button('Скопировать',()=>this.act(()=>copy(text.value))),button('Закрыть',()=>dialog.close())));});
+        body.append(row(button('Скопировать',()=>this.act(()=>copy(editor.currentText()))),button('Закрыть',()=>dialog.close())));});
     }
     showContents(entry) {
         const session=this.e.session(),archive=this.e.archive(session),index=hierarchyIndex(archive.entries),current=index.byId.get(entry.id);

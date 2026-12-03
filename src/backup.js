@@ -50,7 +50,7 @@ export function parseBackup(text) {
     return {format:'pensieve-backup',version:1,exportedAt:requireString(file.exportedAt,'дата копии',100),source,archive,prompts:validatePromptGroups(file.prompts),settings:validateBackupSettings(file.settings)};
 }
 const identity=(entry,chat)=>JSON.stringify([originOf(entry,chat).chat,originOf(entry,chat).id]);
-const content=(entry,entries,chat)=>JSON.stringify([entry.type,entry.title,entry.text,entry.version,entry.sources.map(s=>[s.id,s.hash,s.index,s.previousHidden]),entry.history.map(h=>[h.version,h.title,h.text,h.updatedAt]),childrenIds(entry).map(id=>{const child=entries.find(e=>e.id===id);return child?identity(child,chat):id;})]);
+const content=(entry,entries,chat)=>JSON.stringify([entry.type,entry.title,entry.text,entry.version,entry.translation,entry.sources.map(s=>[s.id,s.hash,s.index,s.previousHidden]),entry.history.map(h=>[h.version,h.title,h.text,h.updatedAt,h.translation]),childrenIds(entry).map(id=>{const child=entries.find(e=>e.id===id);return child?identity(child,chat):id;})]);
 export function planRestore(current,backup,{targetKey,mode='merge',activate=false,uuid,chat=[]}={}) {
     if(!['merge','replace'].includes(mode)||typeof targetKey!=='string'||!targetKey)throw Error('Некорректный способ восстановления.');
     const incoming=validateArchive(backup.archive),archive=mode==='replace'?{...clone(current),entries:[],pending:null}:clone(current),byOrigin=new Map(archive.entries.map(detachLegacy).map(e=>[identity(e,targetKey),e])),used=new Set(archive.entries.map(e=>e.id)),map=new Map(),add=[],matched=[];

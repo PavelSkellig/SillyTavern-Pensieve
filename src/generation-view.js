@@ -14,6 +14,7 @@ export function operationLabel(op={}){
     if(op.stage==='confirm')return `Проверяю сохранение${title}${op.attempt?` · Проверка ${op.attempt}/3`:''}`;
     if(op.stage==='write')return `Сохраняю ${target}${title}`;
     if(op.stage==='coverage')return `Проверяю охват событий${op.segments>1?` · Фрагмент ${op.segment}/${op.segments}`:''}`;
+    if(op.stage==='api'&&op.phase==='translation')return 'Перевожу сводку на английский';
     if(op.stage==='api'&&['synthesis','reduce'].includes(op.phase))return `Объединяю сводки${op.segments>1?` · Фрагмент ${op.segment}/${op.segments}`:''}`;
     if(op.stage==='api')return `Создаю ${target}${title}${op.segments>1?` · Фрагмент ${op.segment}/${op.segments}`:''} · Другой запрос к модели должен подождать`;
     return 'Операция выполняется';

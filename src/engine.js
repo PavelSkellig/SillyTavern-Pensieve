@@ -5,12 +5,13 @@ import {KEY, defaults, emptyArchive, clone, bytes, MAX_ARCHIVE_BYTES, WARN_ARCHI
 import {narrativeOrder} from './order.js';
 import {childrenIds,hierarchyIndex,LEVELS,entryNumber,nextNumber} from './hierarchy.js';
 import {parseBackup,planRestore,validatePromptGroups,validateBackupSettings} from './backup.js';
-import {importedSourceConflicts,hasDetachedSources} from './core.js';
+import {importedSourceConflicts,hasDetachedSources,selectedMemoryText,translationForSave,translationSourceHash} from './core.js';
 import {memorySources,stripMemorySources} from './source-links.js';
 import {SAVE_POLICY,bounded,verifyWrite,SaveJournal,archiveStamp,sameSavedValue,archiveBody,captureSourceState,sourceProof,matchesSourceProof,sourceOutcome,chatStamp,deletionChatStamp,exclusionAfterDeletion} from './save-recovery.js';
 import {createCompression,editCompression} from './compression.js';
 import {appendContinuation,continuationRequest,distinctParagraphs,inputBudget,planSegments,SEGMENT_PROMPT,SYNTHESIS_PROMPT} from './generation.js';
 import {parseCoverage,planCoverage} from './coverage.js';
+import {originalLanguage,TRANSLATION_PROMPT} from './summary-language.js';
 
 export class Engine {
     constructor(host) {this.host=host;this.busy=false;this.cancelled=false;this.memoryEpoch=0;this.diagnosticState='idle';this.operation={state:'idle',stage:'idle',outcome:null};this.operationListeners=new Set();this.recovery=host.recovery??=new SaveJournal();this.nativeWrites=host.saveWrites??=new Map();host.setEngine?.(this);}
@@ -61,6 +62,11 @@ export class Engine {
     async generateDraft(draft,{continuing=false,retry=false,previousText=draft.text}={}) {
         const s=draft.session;this.assert(s);
         const configuration=this.host.configuration?.();
+        if(draft.replaceId){
+            const old=this.archive(s).entries.find(entry=>entry.id===draft.replaceId&&entry.type===draft.type);
+            if(!old||draft.replaceVersion!==undefined&&old.version!==draft.replaceVersion)throw Error('Заменяемая запись изменилась. Откройте её заново.');
+            draft.original??={title:old.title,text:old.text,...(old.translation?{translation:clone(old.translation)}:{})};
+        }
         let blocks,offset=1;
         if(draft.type==='summary') {
             if(draft.replaceId){
@@ -74,7 +80,7 @@ export class Engine {
             const entries=this.archive(s).entries;
             const chosen=childrenIds(draft).map(id=>entries.find(e=>e.id===id));
             if(chosen.some((e,i)=>!e||e.version!==draft.sourceVersions[i]))throw Error('Исходные записи изменились. Выберите их заново.');
-            blocks=chosen.map(e=>`${e.title}\n${e.text}`);
+            blocks=chosen.map(e=>`${e.title}\n${selectedMemoryText(e)}`);
         }
         this.setOperation({stage:'tokens',type:draft.type,title:draft.title,owner:s.key,scope:this.recovery.key(s.key)});
         const connection=await this.host.prepareGeneration?.();
@@ -300,16 +306,17 @@ export class Engine {
     }
     generateArc(ids,options={}) {return this.generateCollection('arc',ids,options);}
     generateVolume(ids,options={}) {return this.generateCollection('volume',ids,options);}
-    async generateCollection(type,ids,{replaceId=null}={}) {
+    async generateCollection(type,ids,{replaceId=null,replaceVersion}={}) {
         return this.run(async()=>{
             const s=this.session(),entries=this.archive(s).entries;
             if(this.archive(s).pending||await this.pendingReceipt(s))throw Error('Сначала завершите незавершённую операцию.');
             if(!Array.isArray(ids)||ids.length<2||new Set(ids).size!==ids.length)throw Error('Выберите не менее двух разных исходных записей.');
             const chosen=ids.map(id=>entries.find(e=>e.id===id));
             if(chosen.some(e=>e?.type!==LEVELS[type].sourceType))throw Error('Выбран неверный уровень или отсутствующая исходная запись.');
-            if(replaceId&&entries.find(e=>e.id===replaceId)?.type!==type)throw Error('Тип заменяемой записи не совпадает.');
-            const links=type==='volume'?{chapterIds:[...ids],summaryIds:[]}:{summaryIds:[...ids]};
             const old=entries.find(entry=>entry.id===replaceId);
+            if(replaceId&&(!old||old.type!==type||replaceVersion!==undefined&&old.version!==replaceVersion||!sameSavedValue(childrenIds(old),ids)))
+                throw Error('Заменяемая запись или её источники изменились. Откройте её заново.');
+            const links=type==='volume'?{chapterIds:[...ids],summaryIds:[]}:{summaryIds:[...ids]};
             return this.generateDraft({session:s,type,...links,sourceVersions:chosen.map(e=>e.version),replaceId,replaceVersion:old?.version,title:old?.title??`${LEVELS[type].name} №${nextNumber(type,entries)}`,order:Math.min(...chosen.map(e=>e.order))});
         });
     }
@@ -318,6 +325,32 @@ export class Engine {
             this.assert(draft.session);
             if(draft.commitId||this.archive(draft.session).pending||await this.pendingReceipt(draft.session))throw Error('Сначала проверьте результат предыдущего сохранения.');
             return this.generateDraft(draft,{retry:true});
+        });
+    }
+    async translateSummary(text,{session,entryId=null,version,type}) {
+        return this.run(async()=>{
+            const assertTarget=()=>{
+                this.assert(session);
+                if(entryId&&!this.archive(session).entries.some(entry=>entry.id===entryId&&entry.version===version))
+                    throw Error('Воспоминание изменилось. Откройте его заново.');
+            };
+            assertTarget();
+            if(typeof text!=='string'||!text.trim())throw Error('Введите текст сводки для перевода.');
+            if(originalLanguage(text)==='en')return null;
+            const configuration=this.host.configuration?.(),connection=await this.host.prepareGeneration?.();
+            this.checkGeneration(session,configuration);
+            const limits=this.host.limits(connection),requestText=TRANSLATION_PROMPT+'\n\n'+text;
+            const tokens=Math.ceil(await bounded(()=>this.host.countGeneration?this.host.countGeneration(requestText,connection):this.host.count(requestText),this.policy().tokensTimeout));
+            if(!Number.isFinite(tokens)||!Number.isFinite(limits.context)||!Number.isFinite(limits.output)||Math.min(limits.output,inputBudget(limits.context,tokens))<1)
+                throw tagError(Error('Текст полностью не помещается в контекст для перевода. Увеличьте лимиты подключения.'),{code:'MEM-005',stage:'tokens',reason:'context-local'});
+            assertTarget();
+            const result=await this.requestGeneration(session,configuration,{prompt:TRANSLATION_PROMPT,source:text,tokens},limits,
+                {id:this.host.uuid(),kind:'translate',level:type,phase:'translation',segment:1,segments:1},connection);
+            assertTarget();
+            if(result.truncated||result.interrupted||result.ambiguous||result.finish!=='stop')
+                throw tagError(Error('Перевод не завершён. Исходный текст сохранён.'),{code:'GEN-007',stage:'response',reason:'truncated'});
+            if(result.text.trim()===text.trim())return null;
+            return {text:result.text,sourceHash:translationSourceHash(text),language:'original'};
         });
     }
     async continueDraft(draft,previousText){
@@ -452,16 +485,19 @@ export class Engine {
             this.host.report?.(tagError(checked.error??Error('Запись ещё не подтверждена. Выполните восстановление в настройках.'),{code:'DATA-002',stage:'save',reason:'save-unconfirmed'}),{operation:'save-'+note.archive.entries.find(e=>e.id===note.entryId).type});return checked;
         },{allowOutstanding:true});
     }
-    async saveDraft(draft,{title,text}) {
+    async saveDraft(draft,{title,text,translation}) {
         return this.run(async()=>{
             this.diagnosticState='saving';const s=draft.session;this.assert(s);
             if(!title?.trim()||!text?.trim())throw Error('Введите название и непустой текст.');
+            if(draft.replaceId&&(draft.truncated||draft.interrupted||draft.synthesisFailed))throw Error('Неполную сводку нельзя использовать для замены. Продолжите или повторите генерацию.');
+            const savedTranslation=translationForSave(text,translation);
             const archive=clone(this.archive(s)),previousReceipt=await this.pendingReceipt(s);
             const committed=draft.commitId&&(previousReceipt&&previousReceipt.operationId===draft.operationId
                 ? previousReceipt.archive.entries.find(e=>e.id===draft.commitId)
                 : archive.entries.find(e=>e.id===draft.commitId));
             if(committed&&committed.version>=draft.commitVersion){
-                if(committed.version!==draft.commitVersion||committed.type!==draft.type||committed.title!==title||committed.text!==text)throw Error('Этот результат уже записан. Завершите проверку сохранения с прежним текстом; изменения внесите через архив.');
+                if(committed.version!==draft.commitVersion||committed.type!==draft.type||committed.title!==title||committed.text!==text||
+                    !sameSavedValue(committed.translation,savedTranslation))throw Error('Этот результат уже записан. Завершите проверку сохранения с прежним текстом; изменения внесите через архив.');
                 if(previousReceipt&&previousReceipt.entryId!==committed.id)throw Error('Предыдущая запись ожидает восстановления. Не сохраняйте её повторно.');
                 const operationId=draft.operationId??this.host.uuid(),kind=!draft.replaceId&&committed.type==='summary'&&s.chat.some(m=>m.extra?.[KEY]?.exclusion?.owners?.includes(committed.id))?'hide':'commit';
                 const note=previousReceipt??this.makeReceipt(s,{...archive,pending:{type:kind,entryId:committed.id,operationId}},operationId,'legacy');this.checkReceiptOwner(archive,note);
@@ -488,6 +524,7 @@ export class Engine {
                 if(old&&chapterRangeKey(old.sources)!==chapterRangeKey(draft.range))throw Error('Для замены нужны исходные сообщения именно этой главы.');
             } else {
                 if(childrenIds(draft).some((id,i)=>archive.entries.find(e=>e.id===id)?.version!==draft.sourceVersions[i]))throw Error('Исходные записи изменились. Повторите генерацию.');
+                if(old&&!sameSavedValue(childrenIds(old),childrenIds(draft)))throw Error('Связи заменяемой записи изменились.');
             }
             this.setOperation({stage:'tokens',type:draft.type,title});
             const compression=typeof draft.compressionSource==='string'?await createCompression(draft.compressionSource,text,this.compressionOptions()):null;
@@ -497,10 +534,11 @@ export class Engine {
                 ? (old?Number(entryNumber(old,archive.entries)):draft.chapterNumber)
                 : undefined;
             const now=new Date().toISOString();
-            const entry=old?reviseEntry(archive.entries,old.id,{title,text}):{
+            const entry=old?reviseEntry(archive.entries,old.id,{title,text,translation:savedTranslation}):{
                 id:draft.commitId??this.host.uuid(),type:draft.type,title,text,createdAt:now,updatedAt:now,order:draft.order,version:1,history:[],active:true,
                 sources:[],summaryIds:[],needsReview:false,restored:false,preset:draft.preset,
             };
+            if(!old&&savedTranslation)entry.translation=savedTranslation;
             if(!old)entry.active=true;
             entry.preset=draft.preset;if(compression)entry.compression=compression;
             if(draft.type==='summary'){
@@ -692,7 +730,16 @@ export class Engine {
         });
     }
     compressionOptions(){return {host:this.host,bounded,timeout:this.policy().tokensTimeout,hash:text=>fingerprint({name:'compression-result',mes:text})};}
-    edit(id,patch) {return this.change(async(a,s)=>{const current=a.entries.find(e=>e.id===id);if(!current)throw Error('Запись не найдена.');const compression=current.compression?await editCompression(current.compression,patch.text,this.compressionOptions()):null;this.assert(s);const entry=reviseEntry(a.entries,id,patch);if(compression)entry.compression=compression;return entry;});}
+    edit(id,patch,{session,version}={}) {
+        return this.change(async(a,s)=>{
+            if(session)this.assert(session);
+            const current=a.entries.find(e=>e.id===id);
+            if(!current||version!==undefined&&current.version!==version)throw Error('Запись изменилась или удалена. Откройте её заново.');
+            const compression=current.compression?await editCompression(current.compression,patch.text,this.compressionOptions()):null;
+            this.assert(s);
+            const entry=reviseEntry(a.entries,id,patch);if(compression)entry.compression=compression;
+        });
+    }
     toggle(id,active) {return this.change(a=>{const e=a.entries.find(e=>e.id===id);if(!e)throw Error('Запись не найдена.');if(e.type==='volume'){const covered=hierarchyIndex(a.entries).descendants(e);for(const child of a.entries)if(covered.has(child.id))child.active=false;}e.active=active;});}
     disableAll() {return this.change(a=>a.entries.forEach(e=>e.active=false));}
 
@@ -965,7 +1012,7 @@ export class Engine {
         const limits=trace({code:'MEM-005',stage:'tokens'},()=>this.host.limits()),modelOverflow=!!text&&(!Number.isFinite(limits.context)||tokens>=limits.context);
         const blocked=enabled&&(!!this.restoring||!!archive.pending||sourceConflicts.length>0||tokens>settings.tokenLimit||conflicts.length>0||!Number.isFinite(tokens)||modelOverflow);
         const diagnostic=this.restoring||archive.pending?{code:'MEM-002',stage:'active',reason:'pending'}:sourceConflicts.length?{code:'MEM-010',stage:'sources',reason:'source-duplicate'}:conflicts.length?{code:'MEM-010',stage:'hierarchy',reason:'memory-overlap'}:!Number.isFinite(tokens)?{code:'MEM-005',stage:'tokens',reason:'count-invalid'}:!Number.isFinite(limits.context)?{code:'MEM-005',stage:'tokens',reason:'limits-unavailable'}:modelOverflow?{code:'MEM-005',stage:'tokens',reason:'context-local'}:{code:'MEM-005',stage:'tokens',reason:'memory-limit'};
-        return {text,tokens,conflicts,sourceConflicts,sourceIds:sources.ids,blocked,enabled,diagnostic,placement:Number(settings.position),limitExceeded:tokens>settings.tokenLimit||modelOverflow,entries:ordered.entries,orderWarnings:ordered.warnings,reason:this.restoring?'Восстановление памяти ожидает подтверждения сохранения.':archive.pending?'Есть незавершённая операция памяти. Завершите её или восстановите исходники в настройках.':sourceConflicts.length?'Восстановленная память повторяет исходные сообщения текущего чата. Отключите её или вручную исключите эти сообщения штатными средствами SillyTavern.':conflicts.length?'Активные воспоминания пересекаются. Отключите дублирующую запись.':modelOverflow?'Активная память с резервом ответа не помещается в контекст текущей модели. Отключите часть записей либо увеличьте лимит.':`Память занимает ≈${tokens} токенов при лимите ${settings.tokenLimit}. Отключите часть записей или увеличьте лимит.`};
+        return {text,tokens,conflicts,sourceConflicts,sourceIds:sources.ids,sourceEpisodes:sources.episodes,blocked,enabled,diagnostic,placement:Number(settings.position),limitExceeded:tokens>settings.tokenLimit||modelOverflow,entries:ordered.entries,orderWarnings:ordered.warnings,reason:this.restoring?'Восстановление памяти ожидает подтверждения сохранения.':archive.pending?'Есть незавершённая операция памяти. Завершите её или восстановите исходники в настройках.':sourceConflicts.length?'Восстановленная память повторяет исходные сообщения текущего чата. Отключите её или вручную исключите эти сообщения штатными средствами SillyTavern.':conflicts.length?'Активные воспоминания пересекаются. Отключите дублирующую запись.':modelOverflow?'Активная память с резервом ответа не помещается в контекст текущей модели. Отключите часть записей либо увеличьте лимит.':`Память занимает ≈${tokens} токенов при лимите ${settings.tokenLimit}. Отключите часть записей или увеличьте лимит.`};
     }
     async prepareContext(request,type='normal',{deferDelivery=false}={}) {
         const s=this.optionalSession();if(!s)return this.refreshMemory();
