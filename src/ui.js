@@ -22,7 +22,13 @@ const editorDisplay=text=>text.replace(/\r\n?/g,'\n');
 const el=(tag,attrs={},text='')=>{const node=document.createElement(tag);for(const [k,v]of Object.entries(attrs))if(k==='class')node.className=v;else if(k==='checked')node.checked=v;else node.setAttribute(k,String(v));if(text)node.textContent=text;return node;};
 const button=(text,fn,primary=false)=>{const b=el('button',{type:'button',class:primary?'pv-primary':''},text);b.addEventListener('click',guardAction(fn,{stage:'handler',operation:'ui',severity:'warning'}));return b;};
 const iconButton=(text,fn,glyph,primary=false)=>{const b=button('',fn,primary);b.append(el('i',{class:'fa-solid '+glyph,'aria-hidden':'true'}),el('span',{},text));return b;};
-const TAB_ICONS={home:'home',archive:'archive',memory:'brain',prompts:'prompts',settings:'settings'};
+const NAV_TABS=[
+    {key:'home',label:'Главная',icon:'home'},
+    {key:'memory',label:'Память',icon:'brain'},
+    {key:'archive',label:'Архив',icon:'archive'},
+    {key:'prompts',label:'Промпты',icon:'prompts'},
+    {key:'settings',label:'Настройки',icon:'settings',drawerKey:'options'},
+];
 const LEVEL_ICONS={summary:'book',arc:'layers',volume:'volume'};
 const SELECTION_KEYS={summary:'chosen',arc:'chaptersChosen',volume:'volumesChosen'};
 const sprite=new URL('../assets/icons_outline_sprite.svg',import.meta.url);
@@ -68,11 +74,13 @@ export class UI {
         title.querySelector('i')?.remove();
         brand.replaceChildren(title);
         mark.replaceChildren(outlineIcon('book'));
-        this.panel.querySelectorAll('[data-tab]').forEach(control=>{
-            const label=control.textContent.trim();
-            control.setAttribute('aria-label',label);
-            control.replaceChildren(outlineIcon(TAB_ICONS[control.dataset.tab],'pv-tab-icon'),el('span',{class:'pv-tab-full'},label));
-        });
+        const nav=this.panel.querySelector('.pv-tabs');
+        nav.replaceChildren(...NAV_TABS.map(({key,label,icon})=>{
+            const control=el('button',{type:'button','data-tab':key,'aria-label':label});
+            control.append(outlineIcon(icon,'pv-tab-icon'),el('span',{class:'pv-tab-full'},label));
+            control.onclick=()=>this.go(key);
+            return control;
+        }));
         // Also upgrade a cached older panel template without requiring a hard reload.
         let minimize=this.panel.querySelector('[data-action="minimize"]');
         if(!minimize)minimize=el('button',{type:'button',class:'pv-icon','data-action':'minimize','aria-label':'Свернуть окно'});
@@ -105,7 +113,6 @@ export class UI {
             if(target?.isConnected&&target.getClientRects().length)target.focus({preventScroll:true});
             else document.querySelector('#send_textarea')?.focus({preventScroll:true});
         });
-        this.panel.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>this.go(b.dataset.tab));
         await this.mountSettingsDrawer();
         // ST creates the wand menu after loading third-party extensions.
         const mountMenu=()=>{const menu=document.querySelector('#extensionsMenu');if(!menu||document.getElementById('pensieve-menu-open'))return;const b=button('',event=>{this.returnFocus=event.currentTarget;this.open();});b.id='pensieve-menu-open';b.classList.add('list-group-item');const label=el('span',{class:'pv-lower-label'});label.append(el('span',{},'Омут памяти'),el('small',{class:'pv-lower-caption'},'Архив воспоминаний'));b.append(el('i',{class:'fa-solid fa-book-open','aria-hidden':'true'}),label);menu.append(b);};mountMenu();
@@ -263,20 +270,13 @@ export class UI {
         header.append(title,icon);
         const content=el('div',{id:'pensieve-settings-content',class:'inline-drawer-content pv-settings-content'});
         const actions=el('div',{class:'pv-settings-actions'});
-        const items=[
-            ['pensieve-settings-home','Главная',TAB_ICONS.home,()=>this.open('home')],
-            ['pensieve-settings-archive','Архив',TAB_ICONS.archive,()=>this.open('archive')],
-            ['pensieve-settings-memory','Память',TAB_ICONS.memory,()=>this.open('memory')],
-            ['pensieve-settings-prompts','Промпты',TAB_ICONS.prompts,()=>this.open('prompts')],
-            ['pensieve-settings-options','Настройки',TAB_ICONS.settings,()=>this.open('settings')],
-        ];
-        for(const [id,label,glyph,action]of items) {
+        for(const {key,label,icon,drawerKey=key} of NAV_TABS) {
             const control=button('',event=>{
-                event.stopPropagation();this.returnFocus=event.currentTarget;action();
+                event.stopPropagation();this.returnFocus=event.currentTarget;this.open(key);
                 const settingsDrawer=document.querySelector('#extensions-settings-button .drawer-content');
                 if(settingsDrawer?.classList.contains('openDrawer'))document.querySelector('#extensions-settings-button .drawer-toggle')?.click();
-            });control.id=id;control.className='pv-settings-action';
-            control.append(outlineIcon(glyph),el('span',{},label));
+            });control.id='pensieve-settings-'+drawerKey;control.className='pv-settings-action';
+            control.append(outlineIcon(icon),el('span',{},label));
             actions.append(control);
         }
         content.append(actions);drawer.append(header,content);root.append(drawer);container.append(root);
