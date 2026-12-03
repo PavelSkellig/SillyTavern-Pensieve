@@ -77,11 +77,15 @@ export class Engine {
             blocks=chosen.map(e=>`${e.title}\n${e.text}`);
         }
         this.setOperation({stage:'tokens',type:draft.type,title:draft.title,owner:s.key,scope:this.recovery.key(s.key)});
-        const preset=this.prompt(draft.type),limits=trace({code:'MEM-005',stage:'tokens'},()=>this.host.limits());
+        const connection=await this.host.prepareGeneration?.();
+        this.checkGeneration(s,configuration);
+        const preset=this.prompt(draft.type),limits=trace({code:'MEM-005',stage:'tokens'},()=>this.host.limits(connection));
         if(!Number.isFinite(limits.context)||!Number.isFinite(limits.output)||limits.output<1)
             throw tagError(Error('Не удалось проверить лимиты контекста и ответа модели.'),{code:'MEM-005',stage:'tokens',reason:'limits-unavailable'});
         const count=async (prompt,body)=>{
-            const value=await trace({code:'MEM-005',stage:'tokens'},()=>bounded(()=>this.host.count(prompt+'\n\n'+body),this.policy().tokensTimeout));
+            const text=prompt+'\n\n'+body;
+            const value=await trace({code:'MEM-005',stage:'tokens'},()=>bounded(
+                ()=>this.host.countGeneration?this.host.countGeneration(text,connection):this.host.count(text),this.policy().tokensTimeout));
             this.checkGeneration(s,configuration);
             if(!Number.isFinite(value)||value<0)throw tagError(Error('Не удалось подсчитать объём запроса.'),{code:'MEM-005',stage:'tokens',reason:'count-invalid'});
             return Math.ceil(value);
@@ -94,7 +98,7 @@ export class Engine {
         const generationId=continuing?draft.generationId:this.host.uuid?.(),sourceCount=blocks.length;
         const meta={id:generationId,kind:continuing?'continue':draft.replaceId||retry?'regenerate':'create',level:draft.type,
             target:draft.replaceId,number:draft.chapterNumber,sourceCount,rangeStart:offset,rangeEnd:offset+sourceCount-1};
-        const context={session:s,configuration,limits,count,meta};
+        const context={session:s,configuration,connection,limits,count,meta};
         let text=continuing&&!state.showFallback?previousText:'',finish='unknown',interrupted=false,reasoningAmbiguous=continuing&&draft.reasoningAmbiguous;
         if(continuing&&state.showFallback)state.fallback=previousText;
         state.showFallback=false;
@@ -123,7 +127,7 @@ export class Engine {
             compressionSource:blocks.join('\n\n'),generationId,generationBatch:state});
         return draft;
     }
-    async generateSegments(state,text,{session,configuration,limits,count,meta},recount){
+    async generateSegments(state,text,{session,configuration,connection,limits,count,meta},recount){
         let finish='unknown',interrupted=false,reasoningAmbiguous=false;
         while(state.index<state.chunks.length){
             const chunk=state.chunks[state.index];
@@ -135,7 +139,7 @@ export class Engine {
             try{
                 result=await this.requestGeneration(session,configuration,{...request,outputLimit:chunk.outputLimit},limits,
                     {...meta,phase:state.phase,inputFirst:original?meta.rangeStart+chunk.first:null,inputLast:original?meta.rangeStart+chunk.last:null,
-                        segment:state.index+1,segments:state.chunks.length});
+                        segment:state.index+1,segments:state.chunks.length},connection);
             }catch(error){
                 this.checkGeneration(session,configuration);
                 const failure=errorMeta(error);
@@ -172,7 +176,7 @@ export class Engine {
             chunks:chunks.map(chunk=>({...chunk,outputLimit}))});
         return true;
     }
-    async checkCoverage(input,{session,configuration,limits,count,meta}){
+    async checkCoverage(input,{session,configuration,connection,limits,count,meta}){
         const result={status:'unavailable',missing:[]};
         if(!this.host.reviewCoverage)return result;
         let checked=0,all=0;
@@ -185,7 +189,7 @@ export class Engine {
                 if(inputBudget(limits.context,request.tokens)<24)continue;
                 const inputFirst=input.offset+request.first,inputLast=input.offset+request.last;
                 const review=await this.requestGeneration(session,configuration,request,limits,
-                    {...meta,phase:'coverage',inputFirst,inputLast,segment:i+1,segments:all});
+                    {...meta,phase:'coverage',inputFirst,inputLast,segment:i+1,segments:all},connection);
                 const findings=!review.truncated&&!review.interrupted&&!review.ambiguous&&parseCoverage(review.text,inputFirst,inputLast);
                 if(!findings)continue;
                 checked++;
@@ -205,16 +209,16 @@ export class Engine {
         if(this.cancelled)throw tagError(Error('Генерация отменена.'),{code:'GEN-006',stage:'api',reason:this.cancelReason??'cancel-user'});
         if(configuration!==this.host.configuration?.())throw Error('Подключение к модели изменилось во время запроса. Повторите генерацию.');
     }
-    async requestGeneration(session,configuration,{prompt,source,tokens,outputLimit},limits,meta){
+    async requestGeneration(session,configuration,{prompt,source,tokens,outputLimit},limits,meta,connection){
         const responseLength=Math.min(Math.floor(limits.output),outputLimit??Infinity,inputBudget(limits.context,tokens));
         if(responseLength<1)throw tagError(Error('В контексте не осталось места для ответа. Уменьшите диапазон или число записей.'),{code:'MEM-005',stage:'tokens',reason:'context-local'});
         this.checkGeneration(session,configuration);
-        const unlock=this.host.lock?.();
+        const unlock=this.host.lock?.(connection);
         let request={},metrics={...meta,context:limits.context,configuredOutput:limits.output,input:tokens,requestedOutput:responseLength};
         try {
             this.setOperation({stage:meta.phase==='coverage'?'coverage':'api',phase:meta.phase,segment:meta.segment,segments:meta.segments});
             const generated=await trace({code:'GEN-001',stage:'api',operation:'generate-'+meta.level,snapshot:{macroUsed:false,generation:'running'}},
-                ()=>this.host[meta.phase==='coverage'?'reviewCoverage':'generate'](prompt,source,{responseLength,phase:meta.phase,onRequest:parameters=>request=parameters}));
+                ()=>this.host[meta.phase==='coverage'?'reviewCoverage':'generate'](prompt,source,{responseLength,phase:meta.phase,onRequest:parameters=>request=parameters,...(connection?{connection}:{})}));
             this.checkGeneration(session,configuration);
             const raw=typeof generated==='string'?generated:generated?.text;
             const finish=generated?.finish??(generated?.truncated?'length':'unknown');

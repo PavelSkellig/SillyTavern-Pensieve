@@ -3,17 +3,21 @@ import {PROMPT_KEY,fingerprint} from './core.js';
 import {automaticMemory} from './placement.js';
 import {TOKENIZER_NAMES,validateCounter} from './compression.js';
 import {responseFinish} from './generation.js';
+import {connectionRequestError,createGenerationConnections,estimateConnectionTokens,withConnectionDeadline} from './generation-connection.js';
 
 export const LITERAL_PROMPT=Symbol.for('pensieve-literal-prompt');
 
 export function createHost(context,core,chats,fetcher=globalThis.fetch,diagnostics=null) {
     let ownGeneration=false,deliveryFormatter=null,cancelCurrent=null,attachedEngine=null;
+    const connections=createGenerationConnections(context,fetcher);
     diagnostics??=new Diagnostics({logger:globalThis.console});
     diagnostics.getSnapshot=()=>diagnosticSnapshot(context,attachedEngine,core);diagnostics.stVersion=()=>core.CLIENT_VERSION;
     const release=()=>{ownGeneration=false;let failure;try{core.setSendButtonState(false);}catch(error){failure=error;}try{context().activateSendButtons();}catch(error){failure??=error;}if(failure)throw tagError(failure,{code:'INT-004',stage:'unlock',reason:'release'});};
     const host={
         diagnostics,setEngine(engine){attachedEngine=engine;},report:(error,meta={})=>diagnostics.report(error,meta),emergencyUnlock:release,
-        context,uuid:()=>context().uuidv4(),count:text=>context().getTokenCountAsync(text),
+        context,connections,uuid:()=>context().uuidv4(),count:text=>context().getTokenCountAsync(text),
+        prepareGeneration:()=>connections.prepare(),
+        countGeneration:(text,connection)=>connection?estimateConnectionTokens(text):host.count(text),
         async macroPresence(){
             const c=context();if(c.mainApi!=='openai')return {status:'unknown'};
             const {promptManager}=await import('/scripts/openai.js');if(!promptManager?.activeCharacter)return {status:'unknown'};
@@ -47,9 +51,11 @@ export function createHost(context,core,chats,fetcher=globalThis.fetch,diagnosti
             const data=await response.json();if(!Array.isArray(data.ids)||!data.ids.length)throw Error('Токенизатор вернул некорректный результат.');return data.ids.length;
         },
         configuration() {
+            if(connections.selection().mode!=='current')return connections.signature();
             const c=context();return JSON.stringify([c.mainApi,c.maxContext,c.chatCompletionSettings,c.textCompletionSettings,core.amount_gen]);
         },
-        limits() {
+        limits(connection) {
+            if(connection)return connection.limits;
             const c=context(),cc=c.mainApi==='openai';
             return {context:Number(core.getMaxContextTokens?.()??(cc?c.chatCompletionSettings.openai_max_context:c.maxContext)),output:Number(core.getMaxResponseTokens?.()??(cc?c.chatCompletionSettings.openai_max_tokens:core.amount_gen))};
         },
@@ -73,17 +79,34 @@ export function createHost(context,core,chats,fetcher=globalThis.fetch,diagnosti
             }
             return {text:body,ambiguous:/<\/?(?:think|thought)>/i.test(body)};
         },
-        lock() {
+        lock(connection) {
+            if(connection)return;
             if(core.isGenerating())throw tagError(Error('SillyTavern уже генерирует ответ. Дождитесь завершения.'),{code:'INT-003',stage:'api',reason:'busy'});
             ownGeneration=true;
             try{core.setSendButtonState(true);context().deactivateSendButtons();}catch(error){try{release();}catch(failure){diagnostics.report(failure,{notify:false});}throw tagError(error,{code:'INT-003',stage:'handler'});}
             return release;
         },
         cancel(reason='cancel-user') {
-            if(!ownGeneration)return;cancelCurrent?.(reason);
+            cancelCurrent?.(reason);
+            if(!ownGeneration)return;
             try{context().stopGeneration();}catch(error){diagnostics.report(tagError(error,{code:'INT-004',stage:'unlock',reason:'release'}));try{context().eventSource.emit(context().eventTypes.GENERATION_STOPPED);}catch{}}
         },
-        async generate(prompt,source,{responseLength,onRequest=()=>{}}={}) {
+        async generate(prompt,source,{responseLength,onRequest=()=>{},connection}={}) {
+            if(connection){
+                const controller=new AbortController(),stream='non-streaming';
+                cancelCurrent=reason=>controller.abort(tagError(Object.assign(Error('Генерация отменена.'),{name:'AbortError'}),{code:'GEN-006',stage:'api',reason}));
+                try{
+                    onRequest({stream,actualOutput:responseLength});
+                    const data=await withConnectionDeadline(signal=>connections.request(connection,prompt,source,responseLength,signal),130000,controller);
+                    const finish=responseFinish(data),interrupted=['interrupted','stop-sequence'].includes(finish);
+                    const received=data?.usage?.completion_tokens??data?.usage?.output_tokens;
+                    const reportedInput=data?.usage?.prompt_tokens??data?.usage?.input_tokens;
+                    onRequest({stream,actualOutput:responseLength,finish,received,reportedInput});
+                    if(finish==='filtered')throw tagError(Error('Модель остановила ответ фильтром. Исходники не изменены.'),{code:'GEN-008',stage:'response',reason:'refused'});
+                    const text=core.extractMessageFromData(data,connection.api);
+                    return {text,finish,truncated:finish==='length'||interrupted,interrupted,received,reportedInput,stream};
+                }finally{cancelCurrent=null;}
+            }
             const c=context(),api=c.mainApi;
             if(!['openai','textgenerationwebui','kobold','koboldhorde','novel'].includes(api))throw tagError(Error('Это подключение не поддерживает проверенную отдельную генерацию. Используйте Chat Completion или Text Completion.'),{code:'GEN-001',stage:'api',reason:'unsupported-api'});
             // ST createRawPrompt substitutes macros, even in structured messages. A nonce-bearing
@@ -139,6 +162,27 @@ export function createHost(context,core,chats,fetcher=globalThis.fetch,diagnosti
                 cancelCurrent=null;c.eventSource.removeListener(c.eventTypes.GENERATION_STOPPED,nativeCancel);c.eventSource.removeListener(event,literal);
                 if(settingsEvent)c.eventSource.removeListener(settingsEvent,observe);
             }
+        },
+        async testGenerationConnection(manualInput) {
+            const mode=connections.selection().mode;
+            if(mode==='manual'){await connections.testManual(manualInput);return;}
+            const probe=['Ответь одним словом.','Напиши OK.'];
+            let text;
+            if(mode==='profile'){
+                const {data,connection}=await connections.testProfile();
+                text=core.extractMessageFromData(data,connection.api);
+            }else{
+                const unlock=host.lock();
+                let timer;
+                try{
+                    timer=setTimeout(()=>host.cancel('cancel-unknown'),25000);
+                    text=(await host.generate(...probe,{responseLength:24})).text;
+                }catch(error){
+                    if(error.name==='AbortError')throw Object.assign(Error('API не ответил вовремя. Проверьте доступность сервера.'),{name:'TimeoutError'});
+                    throw connectionRequestError(error);
+                }finally{clearTimeout(timer);unlock?.();}
+            }
+            if(typeof text!=='string'||!text.trim())throw tagError(Error('API вернул некорректный или пустой ответ.'),{code:'GEN-005',stage:'response',reason:'empty'});
         },
         reviewCoverage(prompt,source,options){return host.generate(prompt,source,options);},
         save:()=>trace({stage:'save'},()=>context().saveMetadata()),

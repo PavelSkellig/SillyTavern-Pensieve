@@ -971,6 +971,36 @@
 .pensieve .pv-theme-label small {margin-top:2px;color:var(--pv-muted)}
 .pensieve .pv-theme-choice .pv-theme-check {width:13px;height:13px;color:var(--pv-bronze);visibility:hidden}
 .pensieve .pv-theme-choice[aria-pressed="true"] .pv-theme-check {visibility:visible}
+
+#pensieve-panel .pv-generation-connection,
+#pensieve-panel .pv-generation-connection .pv-connection-fields {
+    display:grid;
+    grid-template-columns:minmax(0,1fr);
+    gap:8px;
+    min-width:0;
+}
+#pensieve-panel .pv-generation-connection {width:100%;max-width:100%;box-sizing:border-box}
+#pensieve-panel .pv-generation-connection h4 {
+    margin:0;
+    font:600 18px/1.3 var(--pv-heading-font);
+    white-space:normal;
+    overflow-wrap:anywhere;
+}
+#pensieve-panel .pv-generation-connection .pv-row {margin:0;min-width:0}
+#pensieve-panel .pv-generation-connection label {margin:0;min-width:0}
+#pensieve-panel .pv-generation-connection select,
+#pensieve-panel .pv-generation-connection input:not([type="checkbox"]) {width:100%;min-width:0;box-sizing:border-box}
+#pensieve-panel .pv-generation-connection .pv-clear-key {display:flex;align-items:center;gap:7px}
+#pensieve-panel .pv-generation-connection .pv-connection-fields[hidden],
+#pensieve-panel .pv-generation-connection .pv-clear-key[hidden],
+#pensieve-panel .pv-generation-connection button[hidden],
+#pensieve-panel .pv-connection-status:empty {display:none}
+#pensieve-panel .pv-generation-connection p {margin:0;overflow-wrap:anywhere}
+#pensieve-panel .pv-connection-status {color:var(--pv-bronze)}
+@media (max-width:600px){
+    #pensieve-panel .pv-generation-connection select,
+    #pensieve-panel .pv-generation-connection input:not([type="checkbox"]) {font-size:16px}
+}
 #pensieve-panel .pv-memory-overview {
     padding:12px 15px;
     margin:0 0 14px;
