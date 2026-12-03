@@ -114,6 +114,9 @@ export class UI {
             if(this.panel.open&&this.tab==='home')this.render();
         });
         const c=this.e.host.context();
+        for(const name of ['CONNECTION_PROFILE_CREATED','CONNECTION_PROFILE_UPDATED','CONNECTION_PROFILE_DELETED']){
+            if(c.eventTypes[name])c.eventSource.on(c.eventTypes[name],()=>this.refreshGenerationProfiles?.());
+        }
         if(c.eventTypes.APP_READY)c.eventSource.on(c.eventTypes.APP_READY,guardAction(mountMenu,{code:'UI-001',stage:'ui',operation:'ui',severity:'warning'}));
         c.eventSource.on(c.eventTypes.CHAT_CHANGED,guardAction(()=>{
             try{if(this.e.busy)this.e.cancel('chat-changed');}catch(error){this.issue(error,{code:'INT-004',stage:'unlock'});}finally{this.generationView?.clear();}
@@ -294,8 +297,6 @@ export class UI {
         catch(error){this.issue(error);await this.refresh(false).catch(()=>{});return null;}
     }
     open(tab=this.tab) {
-        this.apiConnectionReturn?.remove();
-        this.apiConnectionReturn=null;
         const force=this.windowState==='closed'||this.windowState==='minimized'&&tab!=='prompts';
         this.windowState='open';this.lastMinimizedOperation=false;this.restoreDock.hidden=true;
         if(!this.panel.open)this.panel.show();
@@ -835,106 +836,64 @@ export class UI {
         mode.value=connections.selection().mode;
 
         const current=el('p',{class:'pv-muted'},'Используется текущее подключение SillyTavern');
-        const profileArea=el('div',{class:'pv-connection-fields'});
-        const profileHint=el('p',{class:'pv-muted'});
-        profileArea.append(field('Профиль SillyTavern',profile),profileHint);
-        const instructions=el('div',{class:'pv-connection-fields'});
-        instructions.append(
-            el('p',{},'Ключ сохраняется через SillyTavern.'),
-            el('p',{class:'pv-muted'},'В API Connections выберите Chat Completion → Custom (OpenAI-compatible). Укажите Base URL (обычно с /v1, без /chat/completions), при необходимости введите ключ и ID модели вручную. Сохраните Connection Profile.'),
-            el('p',{class:'pv-muted'},'Сохраните ролевое подключение в отдельном профиле. После настройки Custom API снова выберите ролевой профиль в SillyTavern, затем вернитесь в «Омут памяти» и выберите новый профиль здесь.'),
-        );
+        const profileArea=el('div',{class:'pv-connection-fields'}), profileHint=el('p',{class:'pv-muted'});
+        profileArea.append(field('Профиль SillyTavern',profile),profileHint,
+            el('p',{class:'pv-muted'},'Новые профили создаются в API Connections SillyTavern.'));
         const status=el('p',{role:'status',class:'pv-connection-status'});
-        let working=false, legacyAvailable=false, render=0;
-        const native=button('Настроить API в SillyTavern',()=>{
-            const drawer=document.getElementById('rm_api_block');
-            const toggle=document.querySelector('#sys-settings-button > .drawer-toggle');
-            if(!drawer||!toggle){
-                status.textContent='Откройте API Connections через значок вилки в верхней панели SillyTavern.';
-                return;
-            }
-            this.apiConnectionReturn?.remove();
-            this.apiConnectionReturn=button('Вернуться в «Омут памяти»',()=>{
-                if(drawer.classList.contains('openDrawer'))toggle.click();
-                this.open('settings');
-            });
-            this.apiConnectionReturn.classList.add('menu_button','pv-native-connection-return');
-            drawer.prepend(this.apiConnectionReturn);
-            this.returnFocus=this.apiConnectionReturn;
-            this.minimize();
-            if(!drawer.classList.contains('openDrawer'))toggle.click();
-        },true);
+        let activeTest=null;
         const test=button('Проверить подключение',async()=>{
-            if(working)return;
+            if(activeTest){activeTest.abort();return;}
             if(engine.busy){status.textContent='Дождитесь окончания операции памяти.';return;}
-            working=true;status.textContent='';updateButtons();
+            activeTest=new AbortController();
+            status.textContent='';updateButtons();
             try{
-                await host.testGenerationConnection();
-                status.textContent='Подключение работает';
+                await host.testGenerationConnection(activeTest);
+                if(mode.value!=='profile'||profile.value)status.textContent='Подключение работает';
             }catch(error){
-                status.textContent=error.connectionFailure||error.name==='TimeoutError'?error.message:
-                    'Не удалось выполнить запрос. Проверьте доступность API, ключ, модель и лимиты подключения.';
-            }finally{working=false;updateButtons();}
+                status.textContent=error.name==='AbortError'?'Проверка отменена.':
+                    error.connectionFailure||error.name==='TimeoutError'?error.message:
+                        'Не удалось выполнить запрос. Проверьте выбранное подключение в SillyTavern.';
+            }finally{activeTest=null;updateButtons();}
         });
         section.append(el('p',{class:'pv-muted'},'Одно подключение для глав, частей, томов и перегенерации.'),
-            field('Подключение',mode),current,profileArea,instructions,row(native,test),status);
+            field('Подключение',mode),current,profileArea,row(test),status);
 
         function updateButtons(){
-            mode.disabled=working;
-            profile.disabled=working||profile.options.length<2;
-            native.disabled=working;
-            test.disabled=working||(mode.value!=='current'&&!profile.value&&!legacyAvailable);
+            mode.disabled=!!activeTest;
+            profile.disabled=!!activeTest||profile.options.length<2;
+            test.disabled=!activeTest&&mode.value==='profile'&&!profile.value;
+            test.textContent=activeTest?'Отменить проверку':'Проверить подключение';
         }
 
-        async function update(){
-            const generation=++render;
-            const saved=connections.selection(), custom=saved.mode==='manual';
-            current.hidden=saved.mode!=='current';
-            profileArea.hidden=!current.hidden;
-            instructions.hidden=!custom;
-            native.hidden=saved.mode==='current';
-            status.textContent='';
-            profileHint.textContent='';
-            legacyAvailable=false;
-            let id='';
-            if(saved.mode!=='current'){
-                id=custom?saved.customProfileId:saved.profileId;
+        function refreshProfiles(){
+            if(mode.value==='profile'){
+                const id=connections.selection().profileId;
                 profile.replaceChildren(el('option',{value:''},'Выберите профиль'));
+                profileHint.textContent='';
                 try{
-                    const choices=connections.profiles(saved.mode).slice().sort((a,b)=>a.name.localeCompare(b.name));
+                    const choices=connections.profiles().slice().sort((a,b)=>a.name.localeCompare(b.name));
                     for(const {id,name} of choices)profile.append(el('option',{value:id},name));
-                    const found=choices.some(item=>item.id===id);
-                    if(found)profile.value=id;
-                    if(id&&!found)profileHint.textContent='Сохранённый профиль недоступен. Выберите другой профиль.';
-                    else if(!choices.length)profileHint.textContent=custom?'Нет сохранённых профилей Custom.':'Нет сохранённых профилей.';
-                    native.hidden=!custom&&choices.length>0;
+                    if(choices.some(item=>item.id===id))profile.value=id;
+                    else if(id)profileHint.textContent='Выбранный профиль недоступен. Выберите другой профиль в настройках.';
+                    else if(!choices.length)profileHint.textContent='Нет сохранённых профилей.';
                 }catch(error){profileHint.textContent=error.message;}
             }
             updateButtons();
-            if(custom&&saved.legacyManual&&!id){
-                try{
-                    await connections.prepare();
-                    if(generation!==render||!section.isConnected)return;
-                    legacyAvailable=true;
-                    profileHint.textContent='Используется сохранённое ручное подключение v1.14.0. Чтобы перейти на штатный Custom API, выберите профиль.';
-                }catch(error){
-                    if(generation!==render||!section.isConnected)return;
-                    profileHint.textContent=error.message;
-                }
-                updateButtons();
-            }
         }
 
-        const remember=changes=>{
-            settings.generationConnection={...connections.selection(),...changes};
+        const remember=(profileId=connections.selection().profileId)=>{
+            settings.generationConnection={mode:mode.value,profileId};
             host.context().saveSettingsDebounced();
         };
-        mode.onchange=()=>{remember({mode:mode.value});void update();};
-        profile.onchange=()=>{
-            remember(mode.value==='manual'?{customProfileId:profile.value,legacyManual:false}:{profileId:profile.value});
-            void update();
+        const update=()=>{
+            current.hidden=mode.value!=='current';profileArea.hidden=!current.hidden;
+            status.textContent='';
+            refreshProfiles();
         };
-        void update();
+        mode.onchange=()=>{remember();update();};
+        profile.onchange=()=>{remember(profile.value);update();};
+        this.refreshGenerationProfiles=()=>{if(section.isConnected)refreshProfiles();};
+        update();
     }
     settingsView(archive) {
         const settings=this.e.settings();this.content.append(el('h3',{class:'pv-view-heading'},'Настройки'));

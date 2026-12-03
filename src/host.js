@@ -9,7 +9,7 @@ export const LITERAL_PROMPT=Symbol.for('pensieve-literal-prompt');
 
 export function createHost(context,core,chats,fetcher=globalThis.fetch,diagnostics=null) {
     let ownGeneration=false,deliveryFormatter=null,cancelCurrent=null,attachedEngine=null;
-    const connections=createGenerationConnections(context,fetcher,()=>host.limits());
+    const connections=createGenerationConnections(context,()=>host.limits());
     diagnostics??=new Diagnostics({logger:globalThis.console});
     diagnostics.getSnapshot=()=>diagnosticSnapshot(context,attachedEngine,core);diagnostics.stVersion=()=>core.CLIENT_VERSION;
     const release=()=>{ownGeneration=false;let failure;try{core.setSendButtonState(false);}catch(error){failure=error;}try{context().activateSendButtons();}catch(error){failure??=error;}if(failure)throw tagError(failure,{code:'INT-004',stage:'unlock',reason:'release'});};
@@ -142,7 +142,14 @@ export function createHost(context,core,chats,fetcher=globalThis.fetch,diagnosti
                 onRequest(request);
                 let cancel;const stopped=new Promise((_,reject)=>cancel=(reason='cancel-user')=>reject(tagError(Object.assign(Error('Генерация отменена.'),{name:'AbortError'}),{code:'GEN-006',stage:'api',reason:['chat-changed','cancel-unknown'].includes(reason)?reason:'cancel-user',snapshot:{macroUsed:false,generation:'canceled'}})));cancelCurrent=cancel;
                 c.eventSource.on(c.eventTypes.GENERATION_STOPPED,nativeCancel);
-                const data=await trace({code:'GEN-001',stage:'api',snapshot:{macroUsed:false,generation:'running'}},()=>Promise.race([c.generateRawData({api,prompt:[{role:'user',content:nonce}],systemPrompt:'',instructOverride:true,quietToLoud:true,responseLength}),stopped]));
+                const data=await trace({code:'GEN-001',stage:'api',snapshot:{macroUsed:false,generation:'running'}},()=>{
+                    const native=c.generateRawData({api,prompt:[{role:'user',content:nonce}],systemPrompt:'',instructOverride:true,quietToLoud:true,responseLength});
+                    return Promise.race([native.catch(error=>{
+                        if(c.onlineStatus==='no_connection'&&connectionRequestError(error).connectionFailure==='network')
+                            throw connectionRequestError(Error('No connection'));
+                        throw error;
+                    }),stopped]);
+                });
                 if(!applied)throw tagError(Error('SillyTavern не применил буквальный пользовательский промпт. Генерация не сохранена.'),{code:'GEN-005',stage:'response',reason:'literal-hook'});
                 const finish=responseFinish(data);
                 const interrupted=['interrupted','stop-sequence'].includes(finish);
@@ -163,23 +170,30 @@ export function createHost(context,core,chats,fetcher=globalThis.fetch,diagnosti
                 if(settingsEvent)c.eventSource.removeListener(settingsEvent,observe);
             }
         },
-        async testGenerationConnection() {
+        async testGenerationConnection(controller=new AbortController()) {
             const mode=connections.selection().mode;
             const probe=['Ответь одним словом.','Напиши OK.'];
             let text;
             if(mode!=='current'){
-                const {data,connection}=await connections.testSeparate();
+                const {data,connection}=await connections.testSeparate(controller);
                 text=core.extractMessageFromData(data,connection.api);
             }else{
+                if(controller.signal.aborted)throw controller.signal.reason;
                 const unlock=host.lock();
                 let timer;
+                let timedOut=false;
+                const stop=()=>host.cancel('cancel-user');
                 try{
-                    timer=setTimeout(()=>host.cancel('cancel-unknown'),25000);
+                    controller.signal.addEventListener('abort',stop,{once:true});
+                    timer=setTimeout(()=>{timedOut=true;host.cancel('cancel-unknown');},25000);
                     text=(await host.generate(...probe,{responseLength:24})).text;
                 }catch(error){
-                    if(error.name==='AbortError')throw Object.assign(Error('API не ответил вовремя. Проверьте доступность сервера.'),{name:'TimeoutError'});
+                    if(error.name==='AbortError'){
+                        if(timedOut)throw Object.assign(Error('API не ответил вовремя. Проверьте доступность сервера.'),{name:'TimeoutError'});
+                        throw error;
+                    }
                     throw connectionRequestError(error);
-                }finally{clearTimeout(timer);unlock?.();}
+                }finally{controller.signal.removeEventListener('abort',stop);clearTimeout(timer);unlock?.();}
             }
             if(typeof text!=='string'||!text.trim())throw tagError(Error('API вернул некорректный или пустой ответ.'),{code:'GEN-005',stage:'response',reason:'empty'});
         },

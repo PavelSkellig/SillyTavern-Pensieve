@@ -5,6 +5,7 @@ import {installMemoryEcho} from './src/memory-echo.js';
 import {Diagnostics,tagError,trace} from './src/diagnostics.js';
 import {DiagnosticsView,setErrorSink} from './src/diagnostics-view.js';
 import {SaveJournal,nativeRecoveryStorage} from './src/save-recovery.js';
+import {migrateGenerationConnection} from './src/generation-connection.js';
 const runtime=globalThis[Symbol.for('sillytavern.pensieve.runtime')]??={};
 function storage(){try{return globalThis.localStorage;}catch{return null;}}
 export function boot(){
@@ -16,7 +17,9 @@ export function boot(){
         diagnostics.getScope=()=>user.getCurrentUserHandle();diagnostics.stVersion=()=>core.CLIENT_VERSION;
         verifyHost(context(),core,chats);
         const host=createHost(context,core,chats,globalThis.fetch,diagnostics);host.recovery=new SaveJournal(nativeRecoveryStorage(localforage.createInstance({name:'SillyTavern_Pensieve_Recovery'})),()=>user.getCurrentUserHandle());
-        const engine=new Engine(host);engine.settings();let echo=null;
+        const engine=new Engine(host);
+        if(migrateGenerationConnection(engine.settings()))context().saveSettingsDebounced();
+        let echo=null;
         globalThis.pensieveGenerationInterceptor=async(request,_contextSize,abort,type)=>{
             if(type==='quiet'&&engine.busy)return;
             try{

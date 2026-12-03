@@ -994,7 +994,6 @@
 #pensieve-panel .pv-connection-status:empty {display:none}
 #pensieve-panel .pv-generation-connection p {margin:0;overflow-wrap:anywhere}
 #pensieve-panel .pv-connection-status {color:var(--pv-bronze)}
-#rm_api_block > .pv-native-connection-return {min-height:44px;max-width:100%;white-space:normal;margin:0 0 8px}
 @media (max-width:600px){
     #pensieve-panel .pv-generation-connection select {font-size:16px}
 }

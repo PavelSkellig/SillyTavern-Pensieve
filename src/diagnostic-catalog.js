@@ -74,6 +74,8 @@ export const REASONS=Object.freeze({
  'unsupported-api':'Выбранное подключение не поддерживает отдельную генерацию этим способом.',
  'connection-profile':'Выбранный профиль недоступен. Выберите другой профиль.',
  'connection-disabled':'Менеджер профилей SillyTavern отключён.',
+ 'connection-incompatible':'Эта версия SillyTavern не поддерживает запросы по ID профиля.',
+ 'connection-unconfigured':'Проверьте текущее подключение в API Connections SillyTavern.',
  'connection-plugin':'Прежнее подключение v1.14.0 недоступно. Настройте Custom API и выберите профиль SillyTavern.',
  'connection-missing':'Прежнее подключение v1.14.0 отсутствует. Настройте Custom API и выберите профиль SillyTavern.',
  'connection-custom':'Настройте Custom API и выберите сохранённый профиль SillyTavern.',
