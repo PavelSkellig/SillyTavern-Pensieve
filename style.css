@@ -988,18 +988,15 @@
 }
 #pensieve-panel .pv-generation-connection .pv-row {margin:0;min-width:0}
 #pensieve-panel .pv-generation-connection label {margin:0;min-width:0}
-#pensieve-panel .pv-generation-connection select,
-#pensieve-panel .pv-generation-connection input:not([type="checkbox"]) {width:100%;min-width:0;box-sizing:border-box}
-#pensieve-panel .pv-generation-connection .pv-clear-key {display:flex;align-items:center;gap:7px}
-#pensieve-panel .pv-generation-connection .pv-connection-fields[hidden],
-#pensieve-panel .pv-generation-connection .pv-clear-key[hidden],
-#pensieve-panel .pv-generation-connection button[hidden],
+#pensieve-panel .pv-generation-connection select {width:100%;min-width:0;box-sizing:border-box}
+#pensieve-panel .pv-generation-connection [hidden],
+#pensieve-panel .pv-generation-connection .pv-muted:empty,
 #pensieve-panel .pv-connection-status:empty {display:none}
 #pensieve-panel .pv-generation-connection p {margin:0;overflow-wrap:anywhere}
 #pensieve-panel .pv-connection-status {color:var(--pv-bronze)}
+#rm_api_block > .pv-native-connection-return {min-height:44px;max-width:100%;white-space:normal;margin:0 0 8px}
 @media (max-width:600px){
-    #pensieve-panel .pv-generation-connection select,
-    #pensieve-panel .pv-generation-connection input:not([type="checkbox"]) {font-size:16px}
+    #pensieve-panel .pv-generation-connection select {font-size:16px}
 }
 #pensieve-panel .pv-memory-overview {
     padding:12px 15px;

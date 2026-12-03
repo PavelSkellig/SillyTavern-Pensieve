@@ -8,11 +8,15 @@ export const CONNECTION_MODES = {
 
 const endpoint = '/api/plugins/pensieve-connection';
 const probe = ['Ответь одним словом.', 'Напиши OK.'];
+// ST 1.19 distinguishes a missing ID (use the active key) from an explicit unmatched ID (no key).
+const noSecretId = '00000000-0000-0000-0000-000000000000';
 const messages = {
-    plugin:'Для своего подключения нужен серверный плагин «Омута памяти».',
+    plugin:'Прежнее подключение v1.14.0 недоступно. Настройте Custom API в SillyTavern и выберите сохранённый профиль.',
     disabled:'Менеджер профилей SillyTavern отключён. Включите его в расширениях.',
     profile:'Профиль SillyTavern недоступен. Выберите другой профиль в настройках.',
-    missing:'Сохраните своё подключение в настройках «Омута памяти».',
+    missing:'Прежнее подключение v1.14.0 отсутствует. Настройте Custom API и выберите профиль SillyTavern.',
+    custom:'Настройте Custom API в SillyTavern и выберите сохранённый профиль.',
+    context:'Модель отклонила запрос из-за лимита контекста. Уменьшите диапазон или проверьте лимиты пресета профиля.',
     changed:'Подключение изменилось. Повторите запрос с текущей конфигурацией.',
     url:'Укажите корректный Base URL без логина, пароля, параметров и фрагмента.',
     address:'Сервер SillyTavern запретил этот адрес. Для локального API обратитесь к администратору.',
@@ -34,8 +38,8 @@ function failure(code, status) {
     if(info==='timeout')error.name='TimeoutError';
     const reasons={profile:'connection-profile',disabled:'connection-disabled',plugin:'connection-plugin',missing:'connection-missing',
         changed:'connection-changed',address:'connection-address',model:'connection-model',redirect:'connection-redirect',
-        auth:'api-auth',rate:'api-rate',network:'network'};
-    return tagError(error,{code:info==='format'?'GEN-005':'GEN-001',stage:info==='format'?'response':'api',reason:reasons[info]});
+        auth:'api-auth',rate:'api-rate',network:'network',context:'api-context',custom:'connection-custom'};
+    return tagError(error,{code:info==='format'?'GEN-005':info==='context'?'GEN-002':'GEN-001',stage:info==='format'?'response':'api',reason:reasons[info]});
 }
 
 export function connectionRequestError(error, signal) {
@@ -43,8 +47,9 @@ export function connectionRequestError(error, signal) {
     if(error?.connectionFailure)return error;
     const source = error?.cause ?? error;
     const detail = String(source?.message ?? '').slice(0, 1000);
+    if(/context_length_exceeded|max_tokens_exceeded|token_limit_exceeded|maximum context length|context window|context size.*exceed/i.test(detail))return failure('context',400);
     if(source?.name==='TimeoutError'||/timed? ?out|timeout|\b504\b/i.test(detail))return failure('timeout',504);
-    if(/\b(?:401|403)\b|incorrect api key|unauthori[sz]ed|forbidden|authentication|invalid[_ ]api[_ ]key/i.test(detail))return failure('auth',401);
+    if(/\b(?:401|403)\b|incorrect api key|unauthori[sz]ed|forbidden|authentication|invalid[_ ]api[_ ]key|(?:no|missing)[_ ]api[_ ]key/i.test(detail))return failure('auth',401);
     if(/\b429\b|rate[_ ]limit|quota/i.test(detail))return failure('rate',429);
     if(/model[_ ]not[_ ]found|model.{0,100}(?:not found|does not exist)|\b404\b/i.test(detail))return failure('model',404);
     if(source?.name==='SyntaxError')return failure('format',502);
@@ -64,38 +69,43 @@ function positive(value, fallback) {
 
 export const estimateConnectionTokens = text => Math.ceil(new TextEncoder().encode(text).length / 3);
 
-export function createGenerationConnections(context, fetcher=globalThis.fetch) {
+export function createGenerationConnections(context, fetcher=globalThis.fetch, nativeBudget=()=>({})) {
     function selection() {
         const saved = context().extensionSettings?.pensieve?.generationConnection;
         return {
             mode:Object.hasOwn(CONNECTION_MODES,saved?.mode) ? saved.mode : 'current',
             profileId:typeof saved?.profileId==='string' ? saved.profileId : '',
+            customProfileId:typeof saved?.customProfileId==='string' ? saved.customProfileId : '',
+            legacyManual:saved?.legacyManual===true || saved?.mode==='manual' && !Object.hasOwn(saved,'customProfileId') && !Object.hasOwn(saved,'legacyManual'),
         };
     }
 
-    function profiles() {
+    function profiles(mode='profile') {
         const current = context(), service = current.ConnectionManagerRequestService;
         if(current.extensionSettings?.disabledExtensions?.includes('connection-manager') || typeof service?.sendRequest !== 'function')throw failure('disabled');
         if(!Array.isArray(current.extensionSettings?.connectionManager?.profiles))return [];
         // Unsupported native profile types should neither reach the active roleplay API nor hide valid siblings.
         return current.extensionSettings.connectionManager.profiles.filter(profile=>{
-            if(typeof profile?.id!=='string'||!profile.id||typeof profile.name!=='string')return false;
+            if(typeof profile?.id!=='string'||!profile.id||typeof profile.name!=='string'||mode==='manual'&&profile.api!=='custom')return false;
             try{return service.isProfileSupported?.(profile)??service.getSupportedProfiles().some(item=>item.id===profile.id);}
             catch{return false;}
         });
     }
 
-    function selectedProfile() {
+    function selectedProfile(saved) {
         const current = context();
-        const profile = profiles().find(item=>item.id===selection().profileId);
+        const id=saved.mode==='manual'?saved.customProfileId:saved.profileId;
+        if(saved.mode==='manual'&&!id)throw failure('custom');
+        const profile = profiles(saved.mode).find(item=>item.id===id);
         if(!profile)throw failure('profile');
-        const service = current.ConnectionManagerRequestService, api = service.validateProfile(profile).selected;
+        const service = current.ConnectionManagerRequestService, {selected:api,source}=service.validateProfile(profile);
         // TextCompletionService otherwise fills a missing URL from the current roleplay connection.
-        if((api==='textgenerationwebui'||current.CONNECT_API_MAP?.[profile.api]?.source==='custom')&&!profile['api-url'])throw failure('profile');
+        if((api==='textgenerationwebui'||source==='custom'||profile.api==='custom')&&!profile['api-url'])throw failure('profile');
         const preset = profile.preset && current.getPresetManager?.(api)?.getCompletionPresetByName(profile.preset);
-        const contextLimit = positive(api==='openai'?preset?.openai_max_context:preset?.truncation_length,8192);
-        const output = positive(api==='openai'?preset?.openai_max_tokens:preset?.max_new_tokens,2048);
-        return {mode:'profile',api,profile,preset,limits:{context:contextLimit,output},model:profile.model};
+        const contextLimit = positive(api==='openai'?preset?.openai_max_context:preset?.max_length??preset?.truncation_length);
+        const output = positive(api==='openai'?preset?.openai_max_tokens:preset?.genamt??preset?.max_new_tokens);
+        const fallback = contextLimit&&output?null:nativeBudget();
+        return {mode:'profile',api,profile,preset,limits:{context:contextLimit??fallback?.context,output:output??fallback?.output},model:profile.model};
     }
 
     async function manual(action, body, signal) {
@@ -119,34 +129,32 @@ export function createGenerationConnections(context, fetcher=globalThis.fetch) {
         selection, profiles,
         signature(){
             const saved=selection();
-            if(saved.mode!=='profile')return JSON.stringify(saved.mode);
+            if(saved.mode==='current'||saved.mode==='manual'&&saved.legacyManual&&!saved.customProfileId)return JSON.stringify(saved.mode);
             try{
-                const {profile,preset}=selectedProfile();
-                return JSON.stringify([saved.mode,profile,preset]);
-            }catch{return JSON.stringify([saved.mode,saved.profileId]);}
+                const {profile,preset,limits}=selectedProfile(saved);
+                return JSON.stringify([saved.mode,profile,preset,limits]);
+            }catch{return JSON.stringify([saved.mode,saved.profileId,saved.customProfileId]);}
         },
         async prepare(){
-            const {mode}=selection();
-            if(mode==='current')return null;
-            if(mode==='profile')return selectedProfile();
+            const saved=selection();
+            if(saved.mode==='current')return null;
+            if(saved.mode==='profile'||saved.customProfileId||!saved.legacyManual)return selectedProfile(saved);
             const config=await manual('config');
             if(!config?.revision)throw failure('missing');
-            return {mode,api:'openai',revision:config.revision,model:config.model,limits:{context:8192,output:2048}};
+            return {mode:'legacy-manual',api:'openai',revision:config.revision,model:config.model,limits:{context:8192,output:2048}};
         },
-        manualConfig:()=>manual('config'),
-        saveManual:input=>manual('config',input),
-        testManual:input=>withConnectionDeadline(signal=>manual('test',input,signal),30000),
-        async testProfile(){
-            const connection=selectedProfile();
-            const data=await withConnectionDeadline(signal=>this.request(connection,...probe,24,signal),30000);
+        async testSeparate(){
+            const connection=await this.prepare();
+            const data=await withConnectionDeadline(signal=>this.request(connection,...probe,Math.min(connection.limits.output||24,24),signal),30000);
             return {data,connection};
         },
         async request(connection,prompt,source,maxTokens,signal){
-            if(connection.mode==='manual')return manual('generate',{revision:connection.revision,prompt,source,maxTokens},signal);
+            if(connection.mode==='legacy-manual')return manual('generate',{revision:connection.revision,prompt,source,maxTokens},signal);
             const client=context().ConnectionManagerRequestService, {profile}=connection;
             try{
-                return await client.sendRequest(profile.id,[{role:'system',content:prompt},{role:'user',content:source}],maxTokens,
-                    {signal,stream:false,extractData:false});
+                const messages=[{role:'system',content:prompt},{role:'user',content:source}];
+                const override=!profile['secret-id']&&profile.api==='custom'?{secret_id:noSecretId}:undefined;
+                return await client.sendRequest(profile.id,messages,maxTokens,{signal,stream:false,extractData:false},override);
             }catch(error){throw connectionRequestError(error,signal);}
         },
     };

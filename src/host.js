@@ -9,7 +9,7 @@ export const LITERAL_PROMPT=Symbol.for('pensieve-literal-prompt');
 
 export function createHost(context,core,chats,fetcher=globalThis.fetch,diagnostics=null) {
     let ownGeneration=false,deliveryFormatter=null,cancelCurrent=null,attachedEngine=null;
-    const connections=createGenerationConnections(context,fetcher);
+    const connections=createGenerationConnections(context,fetcher,()=>host.limits());
     diagnostics??=new Diagnostics({logger:globalThis.console});
     diagnostics.getSnapshot=()=>diagnosticSnapshot(context,attachedEngine,core);diagnostics.stVersion=()=>core.CLIENT_VERSION;
     const release=()=>{ownGeneration=false;let failure;try{core.setSendButtonState(false);}catch(error){failure=error;}try{context().activateSendButtons();}catch(error){failure??=error;}if(failure)throw tagError(failure,{code:'INT-004',stage:'unlock',reason:'release'});};
@@ -163,13 +163,12 @@ export function createHost(context,core,chats,fetcher=globalThis.fetch,diagnosti
                 if(settingsEvent)c.eventSource.removeListener(settingsEvent,observe);
             }
         },
-        async testGenerationConnection(manualInput) {
+        async testGenerationConnection() {
             const mode=connections.selection().mode;
-            if(mode==='manual'){await connections.testManual(manualInput);return;}
             const probe=['Ответь одним словом.','Напиши OK.'];
             let text;
-            if(mode==='profile'){
-                const {data,connection}=await connections.testProfile();
+            if(mode!=='current'){
+                const {data,connection}=await connections.testSeparate();
                 text=core.extractMessageFromData(data,connection.api);
             }else{
                 const unlock=host.lock();
