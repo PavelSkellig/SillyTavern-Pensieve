@@ -6,7 +6,17 @@ import {COVERAGE_STATES} from './coverage.js';
 const knownMessages=new Map(Object.entries(STATIC_MESSAGES).map(([id,text])=>[text,id]));
 const tags=new WeakMap(),classes=new Set(['Error','TypeError','SyntaxError','RangeError','ReferenceError','TimeoutError','AbortError','AggregateError']);
 const files=new Set(['index.js','engine.js','host.js','core.js','ui.js','memory-echo.js','prompt-envelope.js','placement.js','source-links.js','order.js','hierarchy.js','backup.js','prompt-presets.js','builtin-prompts.js','generation.js','generation-view.js','diagnostics.js','diagnostic-catalog.js','diagnostics-view.js','version.js','compression.js','script.js','openai.js','macros.js','macro-system.js','eventemitter.js']);
-const apiCodes=new Set(['context_length_exceeded','max_tokens_exceeded','token_limit_exceeded','invalid_api_key','authentication_error','insufficient_quota','rate_limit_exceeded','rate_limit_error','request_timeout','timeout']);
+const apiMessages={
+    context_length_exceeded:'Context length exceeded',max_tokens_exceeded:'Maximum tokens exceeded',token_limit_exceeded:'Token limit exceeded',
+    invalid_api_key:'Invalid API key',authentication_error:'Authentication failed',insufficient_quota:'Insufficient quota',
+    rate_limit_exceeded:'Rate limit exceeded',rate_limit_error:'Rate limit exceeded',request_timeout:'Request timed out',timeout:'Request timed out',
+    model_not_found:'Model not found',invalid_request_error:'Invalid request',permission_denied:'Permission denied',
+    server_error:'Provider server error',service_unavailable:'Service unavailable',
+};
+const apiCodes=new Set(Object.keys(apiMessages));
+const httpMessages={400:'Bad request',401:'Unauthorized',403:'Forbidden',404:'Not found',408:'Request timeout',
+    429:'Too many requests',500:'Internal server error',502:'Bad gateway',503:'Service unavailable',504:'Gateway timeout'};
+const publicApiTexts=new Map([...Object.values(apiMessages),...Object.values(httpMessages)].map(text=>[text.toLowerCase(),text]));
 const severities=new Set(['error','warning','info']),statuses=new Set(['error','blocked','canceled','warning']),generationStates=new Set(['idle','running','saving','canceled','error','unknown']);
 const read=(o,k)=>{try{return o?.[k];}catch{return undefined;}};
 const version=value=>typeof value==='string'?value.match(/\b\d{1,3}\.\d{1,3}\.\d{1,3}\b/)?.[0]??null:null;
@@ -17,6 +27,35 @@ const generationLevels={summary:'Глава',arc:'Часть',volume:'Том'};
 const generationPhases={draft:'сводка источников',reduce:'сжатие промежуточных сводок',synthesis:'объединение',coverage:'проверка охвата',translation:'перевод'};
 const privateReference=value=>typeof value!=='string'||!value?null:/^(?:ref-[a-f0-9]{16}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(value)
     ?value:'ref-'+fingerprint({name:'generation-reference',mes:value.slice(0,200)}).slice(0,16);
+function diagnosticLabel(value,pattern) {
+    if(typeof value!=='string')return null;
+    const label=value.trim();
+    if(!pattern.test(label)||/https?:|authorization|bearer|api[_ -]?key|password|(?:^|\W)(?:sk|pk|ghp|github_pat|xox[baprs])[-_]|[A-Za-z0-9_-]{40,}/i.test(label))return null;
+    return label;
+}
+function safeTranslation(value){
+    if(!value||!Object.hasOwn(generationLevels,value.level))return null;
+    const mode=['current','profile'].includes(value.mode)?value.mode:null;
+    return {level:value.level,number:count(value.number),mode,
+        model:diagnosticLabel(value.model,/^[a-z0-9][a-z0-9_.:/@+-]{0,95}$/i),
+        profile:mode==='profile'?(diagnosticLabel(value.profile,/^[\p{L}\p{N} _().#–-]{1,64}$/u)??privateReference(value.profileId)):null};
+}
+export function providerErrorDetails(error) {
+    let current=error,apiCode=null,http=null,apiText=null;
+    for(let i=0;i<4&&current;i++,current=read(current,'cause')){
+        const provider=read(current,'error')??read(read(read(current,'response'),'data'),'error');
+        const message=read(current,'message');
+        const exposed=read(current,'providerText')??read(provider,'message')??message;
+        if(typeof exposed==='string')apiText??=publicApiTexts.get(exposed.trim().toLowerCase())??null;
+        const values=[read(current,'code'),read(provider,'code'),read(provider,'type'),
+            typeof message==='string'?message.slice(0,1000).match(/\b[a-z]+(?:_[a-z]+)+\b/g)?.find(code=>apiCodes.has(code)):null];
+        apiCode??=values.find(code=>apiCodes.has(code))??null;
+        const status=read(current,'status')??read(read(current,'response'),'status')??
+            (typeof message==='string'?Number(message.match(/(?:HTTP\s+|Got response status\s+)([45]\d\d)\b/i)?.[1]):null);
+        if(Number.isInteger(status)&&status>=400&&status<=599)http??=status;
+    }
+    return {apiCode,http,apiText};
+}
 function validGeneration(value){
     if(!value||!Object.hasOwn(generationKinds,value.kind)||!Object.hasOwn(generationLevels,value.level))return null;
     const id=privateReference(value.id),time=value.time;
@@ -88,8 +127,10 @@ function classify(error,meta){
     const name=read(error,'name'),kind=classes.has(name)?name:'Error',raw=typeof read(error,'message')==='string'?read(error,'message').slice(0,2048):'';
     let code=enumValue(ERRORS,meta.code,kind==='Error'?'INT-005':'INT-001'),reason=enumValue(REASONS,meta.reason,'unknown');
     const stage=enumValue(STAGES,meta.stage,ERRORS[code].stage),api=stage==='api';
-    const rawCode=read(read(error,'error'),'code')??read(error,'code')??read(read(error,'error'),'type')??(apiCodes.has(raw)?raw:null),apiCode=api&&apiCodes.has(rawCode)?rawCode:null;
+    const provider=meta.operation==='translate'?providerErrorDetails(error):null;
+    const rawCode=read(read(error,'error'),'code')??read(error,'code')??read(read(error,'error'),'type')??(apiCodes.has(raw)?raw:null),apiCode=provider?.apiCode??(api&&apiCodes.has(rawCode)?rawCode:null);
     let http=read(error,'status')??read(read(error,'response'),'status');if(!Number.isInteger(http)||http<100||http>599)http=api?Number(raw.match(/^Got response status (\d{3})$/)?.[1])||null:null;
+    http=provider?.http??http;
     if(api){
         if(['context_length_exceeded','max_tokens_exceeded','token_limit_exceeded'].includes(apiCode)){code='GEN-002';reason='api-context';}
         else if(kind==='TimeoutError'||['request_timeout','timeout'].includes(apiCode)||[408,504].includes(http)){code='GEN-003';reason='api-timeout';}
@@ -98,21 +139,32 @@ function classify(error,meta){
         else if(['insufficient_quota','rate_limit_exceeded','rate_limit_error'].includes(apiCode)||http===429)reason='api-rate';
         else if(raw==='Failed to fetch'||raw==='NetworkError when attempting to fetch resource.')reason='network';
     }
-    return {code,reason,stage,kind,http,apiCode,messageId:knownMessages.get(raw)??null,operation:enumValue(OPERATIONS,meta.operation,'unknown'),severity:severities.has(meta.severity)?meta.severity:code==='GEN-006'?'info':code==='UI-001'?'warning':'error',status:statuses.has(meta.status)?meta.status:code==='GEN-006'?'canceled':meta.severity==='warning'||code==='UI-001'?'warning':'error',frames:safeFrames(read(error,'stack')),backupRecovery:safeBackupRecovery(meta.backupRecovery)};
+    return {code,reason,stage,kind,http,apiCode,messageId:knownMessages.get(raw)??null,operation:enumValue(OPERATIONS,meta.operation,'unknown'),severity:severities.has(meta.severity)?meta.severity:code==='GEN-006'?'info':code==='UI-001'?'warning':'error',status:statuses.has(meta.status)?meta.status:code==='GEN-006'?'canceled':meta.severity==='warning'||code==='UI-001'?'warning':'error',frames:safeFrames(read(error,'stack')),backupRecovery:safeBackupRecovery(meta.backupRecovery),
+        translation:meta.operation==='translate'?safeTranslation(meta.translation):null,apiText:provider?.apiText??null};
 }
 function validEntry(value){
     if(!value||!Object.hasOwn(ERRORS,value.code)||!Number.isFinite(value.time)||value.time<0||value.time>9e12)return null;
     const e={id:typeof value.id==='string'&&/^\d+-\d+$/.test(value.id)?value.id:'0-0',time:value.time,lastTime:Number.isFinite(value.lastTime)&&value.lastTime>=value.time&&value.lastTime<=9e12?value.lastTime:value.time,repeats:count(value.repeats)||1,code:value.code,reason:enumValue(REASONS,value.reason,'unknown'),stage:enumValue(STAGES,value.stage,ERRORS[value.code].stage),operation:enumValue(OPERATIONS,value.operation,'unknown'),kind:classes.has(value.kind)?value.kind:'Error',messageId:Object.hasOwn(STATIC_MESSAGES,value.messageId)?value.messageId:null,http:Number.isInteger(value.http)&&value.http>=100&&value.http<=599?value.http:null,apiCode:apiCodes.has(value.apiCode)?value.apiCode:null,severity:severities.has(value.severity)?value.severity:'error',status:statuses.has(value.status)?value.status:'error',version:version(value.version)??VERSION,stVersion:version(value.stVersion),...safeSnapshot(value),frames:Array.isArray(value.frames)?value.frames.filter(f=>files.has(f.file)&&Number.isInteger(f.line)&&f.line>=0&&f.line<1e6&&Number.isInteger(f.column)&&f.column>=0&&f.column<1e6).slice(0,8).map(f=>({file:f.file,line:f.line,column:f.column})):[]};
-    e.backupRecovery=safeBackupRecovery(value.backupRecovery);e.technical=technical(e);return e;
+    e.backupRecovery=safeBackupRecovery(value.backupRecovery);
+    if(e.operation==='translate'){
+        e.translation=safeTranslation(value.translation);
+        e.apiText=typeof value.apiText==='string'?publicApiTexts.get(value.apiText.toLowerCase())??null:null;
+    }
+    e.technical=technical(e);return e;
 }
 export function describeError(value){
     const e=validEntry(value);if(!e)return null;
     const reason=(e.reason==='unknown'&&e.messageId?'Обнаружено: '+STATIC_MESSAGES[e.messageId]:REASONS[e.reason])+(e.http?' Получен HTTP '+e.http+'.':'');
-    const recovery=backupRecoveryText(e.backupRecovery);return {title:ERRORS[e.code].title,reason,action:ERRORS[e.code].action,stage:STAGES[e.stage],operation:OPERATIONS[e.operation],technical:e.technical,stack:e.frames.map(f=>`${f.file}:${f.line}:${f.column}`).join('\n')||'Безопасные кадры стека недоступны.',recovery,brief:[`Ошибка: ${ERRORS[e.code].title}.\nПричина: ${reason}\nЭтап: ${STAGES[e.stage]}.\nЧто делать: ${ERRORS[e.code].action}`,recovery].filter(Boolean).join('\n')};
+    const recovery=backupRecoveryText(e.backupRecovery), t=e.translation;
+    const translation=t?[`Запись: ${generationLevels[t.level]}${t.number>0?' №'+t.number:''}`,
+        `Модель: ${t.model??'не определена'}`,
+        `Профиль подключения: ${t.mode==='current'?'Текущее подключение SillyTavern':t.profile??'не определён'}`].join('\n'):'';
+    const apiMessage=e.operation==='translate'?(e.apiText??apiMessages[e.apiCode]??httpMessages[e.http]??''):'';
+    return {title:ERRORS[e.code].title,reason,action:ERRORS[e.code].action,stage:STAGES[e.stage],operation:OPERATIONS[e.operation],technical:e.technical,stack:e.frames.map(f=>`${f.file}:${f.line}:${f.column}`).join('\n')||'Безопасные кадры стека недоступны.',recovery,translation,apiMessage,brief:[`Ошибка: ${ERRORS[e.code].title}.\nПричина: ${reason}\nЭтап: ${STAGES[e.stage]}.\nЧто делать: ${ERRORS[e.code].action}`,recovery].filter(Boolean).join('\n')};
 }
 export function formatDiagnosticReport(entries){
     const safe=entries.slice(-20).map(validEntry).filter(Boolean);
-    return 'Омут памяти — диагностика\n'+(safe.length?safe.map(e=>{const d=describeError(e),a=e.active,mode=({'-1':'Никуда (только макрос)','0':'После основного промпта','1':'Внутри чата','2':'Перед основным промптом'})[e.mode]??'не определён';return [`Версия: ${e.version}`,`SillyTavern: ${e.stVersion??'не определена'}`,`Дата: ${new Date(e.time).toISOString()}`,`Код: ${e.code}`,`Операция: ${d.operation}`,`Этап: ${d.stage}`,`Статус операции: ${e.status}`,...(d.recovery?[d.recovery]:[]),`Техническое сообщение: ${d.technical}`,`Причина: ${d.reason}`,`Что делать: ${d.action}`,`Стек:\n${d.stack}`,`Режим инжекта: ${mode}`,`{{memory_echo}}: ${e.macroUsed===null?'не определено':e.macroUsed?'использовался':'не использовался'}`,`Активные записи — Глав: ${a.chapters??'—'}; Частей: ${a.parts??'—'}; Томов: ${a.volumes??'—'}`,`Состояние генерации: ${e.generation}`,`Повторов: ${e.repeats}`].join('\n');}).join('\n\n---\n\n'):'Журнал пуст.');
+    return 'Омут памяти — диагностика\n'+(safe.length?safe.map(e=>{const d=describeError(e),a=e.active,mode=({'-1':'Никуда (только макрос)','0':'После основного промпта','1':'Внутри чата','2':'Перед основным промптом'})[e.mode]??'не определён';return [`Версия: ${e.version}`,`SillyTavern: ${e.stVersion??'не определена'}`,`Дата: ${new Date(e.time).toISOString()}`,`Код: ${e.code}`,`Операция: ${d.operation}`,`Этап: ${d.stage}`,`Статус операции: ${e.status}`,...(d.recovery?[d.recovery]:[]),...(d.translation?[d.translation]:[]),...(d.apiMessage?['Сообщение API (без личных данных): '+d.apiMessage]:[]),`Техническое сообщение: ${d.technical}`,`Причина: ${d.reason}`,`Что делать: ${d.action}`,`Стек:\n${d.stack}`,`Режим инжекта: ${mode}`,`{{memory_echo}}: ${e.macroUsed===null?'не определено':e.macroUsed?'использовался':'не использовался'}`,`Активные записи — Глав: ${a.chapters??'—'}; Частей: ${a.parts??'—'}; Томов: ${a.volumes??'—'}`,`Состояние генерации: ${e.generation}`,`Повторов: ${e.repeats}`].join('\n');}).join('\n\n---\n\n'):'Журнал пуст.');
 }
 export class Diagnostics {
     constructor({storage=null,getScope=()=> 'local',getSnapshot=()=>({}),stVersion=null,now=()=>Date.now(),logger=globalThis.console}={}){
@@ -165,7 +217,7 @@ export class Diagnostics {
             if(seen?.key===this.key){const previous=this.records.find(e=>e.id===seen.id);if(previous){const rank={info:0,warning:1,error:2};if(rank[entry.severity]>rank[previous.severity]||entry.status==='blocked'&&previous.status!=='blocked'){this.records=this.records.filter(e=>e!==previous);this.records.push(previous);Object.assign(previous,{severity:entry.severity,status:entry.status,lastTime:time,macroUsed:entry.macroUsed,generation:entry.generation});this.persist();this.emit(previous,meta.notify!==false);}return structuredClone(previous);}}
             while(this.records.some(e=>e.id===entry.id))entry.id=`${time}-${++this.serial}`;
             const signature=e=>JSON.stringify([e.code,e.reason,e.stage,e.operation,e.kind,e.http,e.apiCode,e.messageId,e.frames,e.mode,e.macroUsed,e.generation,e.status,e.severity,e.backupRecovery]);
-            const repeated=this.records.find(e=>time-e.lastTime<60000&&time>=e.lastTime&&signature(e)===signature(entry));
+            const repeated=entry.operation==='translate'?null:this.records.find(e=>time-e.lastTime<60000&&time>=e.lastTime&&signature(e)===signature(entry));
             if(repeated){this.records=this.records.filter(e=>e!==repeated);this.records.push(repeated);repeated.lastTime=time;repeated.repeats=Math.min(1e7,repeated.repeats+1);this.seen.set(error,{key:this.key,id:repeated.id});this.persist();this.emit(repeated,false);return structuredClone(repeated);}
             this.records.push(entry);this.records=this.records.slice(-20);this.seen.set(error,{key:this.key,id:entry.id});this.persist();
             try{const fn=entry.severity==='info'?this.logger?.info:this.logger?.warn;fn?.call(this.logger,'[Pensieve]',formatDiagnosticReport([entry]));}catch{}

@@ -1,4 +1,4 @@
-import {tagError} from './diagnostics.js';
+import {providerErrorDetails,tagError} from './diagnostics.js';
 
 export const CONNECTION_MODES = {
     current:'Текущее подключение SillyTavern',
@@ -22,9 +22,9 @@ const messages = {
     network:'Не удалось связаться с API. Проверьте выбранное подключение.',
 };
 
-function failure(code, status) {
+function failure(code, status, apiCode, providerText) {
     const info = Object.hasOwn(messages, code) ? code : 'network';
-    const error = Object.assign(Error(messages[info]), {connectionFailure:info, status});
+    const error = Object.assign(Error(messages[info]), {connectionFailure:info, status, code:apiCode, providerText});
     if(info==='timeout')error.name='TimeoutError';
     const reasons={profile:'connection-profile',disabled:'connection-disabled',incompatible:'connection-incompatible',
         unconfigured:'connection-unconfigured',model:'connection-model',auth:'api-auth',rate:'api-rate',network:'network',context:'api-context'};
@@ -35,15 +35,17 @@ export function connectionRequestError(error, signal) {
     if(signal?.aborted)return signal.reason;
     if(error?.connectionFailure)return error;
     const source = error?.cause ?? error;
-    const detail = String(source?.message ?? '').slice(0, 1000);
-    if(/no connection|not connected|not configured|no endpoint/i.test(detail))return failure('unconfigured');
-    if(/context_length_exceeded|max_tokens_exceeded|token_limit_exceeded|maximum context length|context window|context size.*exceed/i.test(detail))return failure('context',400);
-    if(source?.name==='TimeoutError'||/timed? ?out|timeout|\b504\b/i.test(detail))return failure('timeout',504);
-    if(/\b(?:401|403)\b|incorrect api key|unauthori[sz]ed|forbidden|authentication|invalid[_ ]api[_ ]key|(?:no|missing)[_ ]api[_ ]key/i.test(detail))return failure('auth',401);
-    if(/\b429\b|rate[_ ]limit|quota/i.test(detail))return failure('rate',429);
-    if(/model[_ ]not[_ ]found|model.{0,100}(?:not found|does not exist)|\b404\b/i.test(detail))return failure('model',404);
-    if(source?.name==='SyntaxError')return failure('format',502);
-    return failure('network');
+    const {apiCode,http,apiText}=providerErrorDetails(error);
+    const detail=String(source?.error?.message??source?.message??'').slice(0,1000)+' '+(apiCode??'');
+    const failed=kind=>failure(kind,http,apiCode,apiText);
+    if(/no connection|not connected|not configured|no endpoint/i.test(detail))return failed('unconfigured');
+    if(/context_length_exceeded|max_tokens_exceeded|token_limit_exceeded|maximum context length|context window|context size.*exceed/i.test(detail))return failed('context');
+    if(source?.name==='TimeoutError'||[408,504].includes(http)||/timed? ?out|timeout/i.test(detail))return failed('timeout');
+    if([401,403].includes(http)||/incorrect api key|unauthori[sz]ed|forbidden|authentication|permission[_ ]denied|invalid[_ ]api[_ ]key|(?:no|missing)[_ ]api[_ ]key/i.test(detail))return failed('auth');
+    if(http===429||/rate[_ ]limit|quota|too many requests/i.test(detail))return failed('rate');
+    if(http===404||/model[_ ]not[_ ]found|model.{0,100}(?:not found|does not exist)/i.test(detail))return failed('model');
+    if(source?.name==='SyntaxError')return failed('format');
+    return failed('network');
 }
 
 export async function withConnectionDeadline(send, timeout, controller=new AbortController()) {

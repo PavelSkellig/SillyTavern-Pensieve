@@ -11,7 +11,7 @@ import {SAVE_POLICY,bounded,verifyWrite,SaveJournal,archiveStamp,sameSavedValue,
 import {createCompression,editCompression} from './compression.js';
 import {appendContinuation,continuationRequest,distinctParagraphs,inputBudget,planSegments,SEGMENT_PROMPT,SYNTHESIS_PROMPT} from './generation.js';
 import {parseCoverage,planCoverage} from './coverage.js';
-import {originalLanguage,TRANSLATION_PROMPT} from './summary-language.js';
+import {originalLanguage,planTranslation,translationResponse,TRANSLATION_PROMPT} from './summary-language.js';
 
 export class Engine {
     constructor(host) {this.host=host;this.busy=false;this.cancelled=false;this.memoryEpoch=0;this.diagnosticState='idle';this.operation={state:'idle',stage:'idle',outcome:null};this.operationListeners=new Set();this.recovery=host.recovery??=new SaveJournal();this.nativeWrites=host.saveWrites??=new Map();host.setEngine?.(this);}
@@ -223,8 +223,11 @@ export class Engine {
         let request={},metrics={...meta,context:limits.context,configuredOutput:limits.output,input:tokens,requestedOutput:responseLength};
         try {
             this.setOperation({stage:meta.phase==='coverage'?'coverage':'api',phase:meta.phase,segment:meta.segment,segments:meta.segments});
-            const generated=await trace({code:'GEN-001',stage:'api',operation:'generate-'+meta.level,snapshot:{macroUsed:false,generation:'running'}},
-                ()=>this.host[meta.phase==='coverage'?'reviewCoverage':'generate'](prompt,source,{responseLength,phase:meta.phase,onRequest:parameters=>request=parameters,...(connection?{connection}:{})}));
+            const generate=()=>this.host[meta.phase==='coverage'?'reviewCoverage':'generate'](prompt,source,
+                {responseLength,phase:meta.phase,onRequest:parameters=>request=parameters,...(connection?{connection}:{})});
+            const translation=meta.phase==='translation';
+            const generated=await trace({code:'GEN-001',stage:'api',operation:translation?'translate':'generate-'+meta.level,snapshot:{macroUsed:false,generation:'running'}},
+                ()=>translation&&!connection?bounded(generate,130000,()=>this.host.cancel?.('cancel-unknown')):generate());
             this.checkGeneration(session,configuration);
             const raw=typeof generated==='string'?generated:generated?.text;
             const finish=generated?.finish??(generated?.truncated?'length':'unknown');
@@ -327,31 +330,59 @@ export class Engine {
             return this.generateDraft(draft,{retry:true});
         });
     }
-    async translateSummary(text,{session,entryId=null,version,type}) {
-        return this.run(async()=>{
-            const assertTarget=()=>{
-                this.assert(session);
-                if(entryId&&!this.archive(session).entries.some(entry=>entry.id===entryId&&entry.version===version))
-                    throw Error('Воспоминание изменилось. Откройте его заново.');
-            };
-            assertTarget();
-            if(typeof text!=='string'||!text.trim())throw Error('Введите текст сводки для перевода.');
-            if(originalLanguage(text)==='en')return null;
-            const configuration=this.host.configuration?.(),connection=await this.host.prepareGeneration?.();
-            this.checkGeneration(session,configuration);
-            const limits=this.host.limits(connection),requestText=TRANSLATION_PROMPT+'\n\n'+text;
-            const tokens=Math.ceil(await bounded(()=>this.host.countGeneration?this.host.countGeneration(requestText,connection):this.host.count(requestText),this.policy().tokensTimeout));
-            if(!Number.isFinite(tokens)||!Number.isFinite(limits.context)||!Number.isFinite(limits.output)||Math.min(limits.output,inputBudget(limits.context,tokens))<1)
-                throw tagError(Error('Текст полностью не помещается в контекст для перевода. Увеличьте лимиты подключения.'),{code:'MEM-005',stage:'tokens',reason:'context-local'});
-            assertTarget();
-            const result=await this.requestGeneration(session,configuration,{prompt:TRANSLATION_PROMPT,source:text,tokens},limits,
-                {id:this.host.uuid(),kind:'translate',level:type,phase:'translation',segment:1,segments:1},connection);
-            assertTarget();
-            if(result.truncated||result.interrupted||result.ambiguous||result.finish!=='stop')
-                throw tagError(Error('Перевод не завершён. Исходный текст сохранён.'),{code:'GEN-007',stage:'response',reason:'truncated'});
-            if(result.text.trim()===text.trim())return null;
-            return {text:result.text,sourceHash:translationSourceHash(text),language:'original'};
-        });
+    async translateSummary(text,{session,entryId=null,version,type,number}={}) {
+        let identity;
+        try{
+            return await this.run(async()=>{
+                identity=this.host.generationIdentity?.();
+                const assertTarget=()=>{
+                    this.assert(session);
+                    if(entryId&&!this.archive(session).entries.some(entry=>entry.id===entryId&&entry.version===version))
+                        throw tagError(Error('Воспоминание изменилось. Откройте его заново.'),{code:'DATA-006',stage:'validation',reason:'state-changed'});
+                };
+                assertTarget();
+                if(typeof text!=='string'||!text.trim())throw tagError(Error('Введите текст сводки для перевода.'),{code:'DATA-006',stage:'validation',reason:'invalid-data'});
+                if(originalLanguage(text)==='en')return null;
+                const configuration=this.host.configuration?.();
+                const connection=await trace({code:'GEN-001',stage:'api'},()=>this.host.prepareGeneration?.());
+                identity=this.host.generationIdentity?.(connection)??identity;
+                this.checkGeneration(session,configuration);
+                this.setOperation({stage:'tokens',type});
+                const tokenStage={code:'MEM-005',stage:'tokens'};
+                const limits=trace(tokenStage,()=>this.host.limits(connection));
+                if(!Number.isFinite(limits?.context)||!Number.isFinite(limits?.output)||limits.output<1)
+                    throw tagError(Error('Не удалось проверить лимиты перевода.'),{...tokenStage,reason:'limits-unavailable'});
+                const count=async(prompt,source)=>{
+                    const input=prompt+'\n\n'+source;
+                    const tokens=await trace({...tokenStage,reason:'count-invalid'},()=>bounded(
+                        ()=>this.host.countGeneration?this.host.countGeneration(input,connection):this.host.count(input),this.policy().tokensTimeout));
+                    this.checkGeneration(session,configuration);
+                    if(!Number.isFinite(tokens)||tokens<0)throw tagError(Error('Не удалось подсчитать объём перевода.'),{...tokenStage,reason:'count-invalid'});
+                    return Math.ceil(tokens);
+                };
+                const parts=await planTranslation(text,limits,count);
+                if(!parts)throw tagError(Error('Текст полностью не помещается в контекст для перевода. Увеличьте лимиты подключения.'),{...tokenStage,reason:'context-local'});
+                const id=this.host.uuid(),translated=[];
+                for(const [index,part] of parts.entries()){
+                    assertTarget();
+                    const result=await this.requestGeneration(session,configuration,{prompt:TRANSLATION_PROMPT,source:part.source,tokens:part.tokens},limits,
+                        {id,kind:'translate',level:type,number,phase:'translation',segment:index+1,segments:parts.length},connection);
+                    assertTarget();
+                    const response=translationResponse(result);
+                    if(response.reason)throw tagError(Error('Перевод не завершён. Исходный текст сохранён.'),{
+                        code:response.reason==='truncated'?'GEN-007':'GEN-009',stage:'response',reason:response.reason});
+                    if(!response.text.trim())throw tagError(Error('Модель вернула пустой перевод.'),{code:'GEN-004',stage:'response',reason:'empty'});
+                    translated.push(part.before+response.text);
+                }
+                const result=translated.join('');
+                if(result.trim().replace(/\s+/gu,' ')===text.trim().replace(/\s+/gu,' '))return null;
+                return {text:result,sourceHash:translationSourceHash(text),language:'original'};
+            });
+        }catch(error){
+            const tagged=tagError(error,{operation:'translate',translation:{...identity,level:type,number}});
+            this.host.report?.(tagged,{notify:false});
+            throw tagged;
+        }
     }
     async continueDraft(draft,previousText){
         return this.run(async()=>{

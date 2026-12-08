@@ -16,6 +16,16 @@ export function createHost(context,core,chats,fetcher=globalThis.fetch,diagnosti
     const host={
         diagnostics,setEngine(engine){attachedEngine=engine;},report:(error,meta={})=>diagnostics.report(error,meta),emergencyUnlock:release,
         context,connections,uuid:()=>context().uuidv4(),count:text=>context().getTokenCountAsync(text),
+        generationIdentity(connection){
+            try{
+                const c=context(),{mode,profileId}=connections.selection();
+                if(mode==='profile'){
+                    const profile=connection?.profile??c.extensionSettings.connectionManager?.profiles?.find(item=>item.id===profileId);
+                    return {mode,profileId,profile:profile?.name,model:profile?.model};
+                }
+                return {mode,model:core.getGeneratingModel?.()??(c.mainApi==='openai'?c.getChatCompletionModel?.():undefined)};
+            }catch{return {};}
+        },
         prepareGeneration:()=>connections.prepare(),
         countGeneration:(text,connection)=>connection?estimateConnectionTokens(text):host.count(text),
         async macroPresence(){

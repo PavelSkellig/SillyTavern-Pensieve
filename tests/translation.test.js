@@ -3,6 +3,8 @@ import test from 'node:test';
 import {clone,selectedMemoryText,translationSourceHash} from '../src/core.js';
 import {createBackup,parseBackup} from '../src/backup.js';
 import {saveFixture} from './save-fixture.js';
+import {Diagnostics} from '../src/diagnostics.js';
+import {connectionRequestError} from '../src/generation-connection.js';
 
 const original='Она оставила письмо на столе.';
 const english='She left the letter on the table.';
@@ -73,4 +75,70 @@ test('collections send one selected language per source, and translations cannot
     reply({text:english,finish:'stop'});
     await assert.rejects(translating);
     assert.equal(e.archive().entries.length,0);
+});
+
+test('a provider without a finish reason can confirm a complete translation in its response',async()=>{
+    const {e,host}=saveFixture();
+    host.generate=async(prompt)=>{
+        const marker=prompt.match(/PENSIEVE_TRANSLATION_DONE/)?.[0];
+        return {text:[english,marker].filter(Boolean).join('\n'),finish:'unknown'};
+    };
+    const translated=await e.translateSummary(original,{session:e.session(),type:'summary',number:1});
+    assert.equal(translated.text,english);
+});
+
+test('translation errors are recorded under the summary, connection and response stage',async()=>{
+    const {e,host}=saveFixture();
+    const diagnostics=new Diagnostics({logger:null});
+    host.report=(error,meta)=>diagnostics.report(error,meta);
+    host.generationIdentity=()=>({mode:'profile',model:'anthropic/claude-sonnet',profile:'Перевод'});
+    host.generate=async()=>({text:'Partial.',finish:'length',truncated:true});
+    await assert.rejects(e.translateSummary(original,{session:e.session(),type:'arc',number:7}));
+    const [entry]=diagnostics.entries;
+    assert.equal(entry.operation,'translate');
+    assert.equal(entry.stage,'response');
+    assert.equal(entry.code,'GEN-007');
+    assert.deepEqual(entry.translation,{level:'arc',number:7,mode:'profile',model:'anthropic/claude-sonnet',profile:'Перевод'});
+});
+
+test('long translations use bounded fragments and never return a partial translation',async()=>{
+    const {e,host}=saveFixture();
+    const text=Array.from({length:8},(_,i)=>`Она нашла древнее письмо №${i} и долго рассказывала им о том, что увидела накануне.`).join('\n\n');
+    host.limits=()=>({context:4096,output:70});
+    const sent=[];
+    host.generate=async(_prompt,source,options)=>{
+        assert.ok(options.responseLength<=70);
+        sent.push(source);
+        return {text:english,finish:'stop'};
+    };
+    const result=await e.translateSummary(text,{session:e.session(),type:'volume',number:4});
+    assert.ok(sent.length>1);
+    assert.equal(sent.join('\n\n'),text);
+    assert.equal(result.text,Array(sent.length).fill(english).join('\n\n'));
+    let attempts=0;
+    host.generate=async()=>++attempts===1?{text:english,finish:'stop'}:{text:'Partial.',finish:'length',truncated:true};
+    await assert.rejects(e.translateSummary(text,{session:e.session(),type:'volume',number:4}),/перевод.*не завершён/i);
+    assert.equal(attempts,2);
+    assert.equal(e.archive().entries.length,0);
+});
+
+test('distinct failures stay in the common journal without provider secrets or text',async()=>{
+    const {e,host}=saveFixture(),diagnostics=new Diagnostics({logger:null});
+    host.report=(error,meta)=>diagnostics.report(error,meta);
+    host.generationIdentity=()=>({mode:'profile',model:'sk-private-credential',profile:'Bearer sk-private-credential'});
+    host.generate=async()=>{
+        const provider=Object.assign(Error('Invalid API key; private dialogue'),{status:401,code:'invalid_api_key'});
+        throw connectionRequestError(new Error('Request failed',{cause:provider}));
+    };
+    for(let attempt=0;attempt<2;attempt++)await assert.rejects(e.translateSummary(original,{session:e.session(),type:'volume',number:6}));
+    assert.equal(diagnostics.entries.length,2);
+    const entry=diagnostics.entries.at(-1);
+    assert.equal(entry.apiCode,'invalid_api_key');
+    assert.equal(entry.http,401);
+    assert.equal(entry.translation.model,null);
+    assert.equal(entry.translation.profile,null);
+    const exported=diagnostics.reportText();
+    assert.match(exported,/Том №6/);
+    assert.match(exported,/Сообщение API.*Invalid API key/);
+    assert.doesNotMatch(exported+JSON.stringify(diagnostics.entries),/sk-private-credential|private dialogue|оставила/);
 });

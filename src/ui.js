@@ -1195,7 +1195,7 @@ export class UI {
         });
         return this.generationView.generate(fn,options);
     }
-    summaryEditor({text,translation:initial,session,entryId,version,type,editable,canTranslate=()=>true,onUpdate=()=>{}}) {
+    summaryEditor({text,translation:initial,session,entryId,version,type,number,editable,canTranslate=()=>true,onUpdate=()=>{}}) {
         const element=el('div',{class:'pv-summary-editor'});
         const english=el('textarea',{'aria-label':'Английский перевод'});english.readOnly=true;
         const sourceField=field(editable?'Текст — можно отредактировать':'Текст',text),englishField=field('English',english);
@@ -1211,13 +1211,17 @@ export class UI {
             running=true;cancellation=false;status.textContent='Перевожу актуальный текст сводки…';paint();onUpdate();
             const source=sourceText();
             try{
-                const result=await this.e.translateSummary(source,{session,entryId,version,type});
+                const result=await this.e.translateSummary(source,{session,entryId,version,type,number});
                 if(closed||cancellation||!element.isConnected||source!==sourceText())return;
                 if(result){translation={...result};status.textContent='Перевод готов. Выберите язык перед сохранением.';}
                 else status.textContent='Текст уже на английском или перевод совпадает с оригиналом.';
             }catch(error){
-                if(!closed)status.textContent=cancellation?'Перевод отменён.':
-                    errorMeta(error).code==='GEN-007'?'Перевод не завершён. Исходный текст сохранён.':this.issue(error,{severity:'warning'});
+                if(!closed){
+                    const code=errorMeta(error).code;
+                    const report=this.e.host.report?.(error,{operation:'translate',notify:false});
+                    status.textContent=cancellation?'Перевод отменён.':['GEN-007','GEN-009'].includes(code)?
+                        'Перевод не завершён. Исходный текст сохранён.':(report?describeError(report).brief:'Перевод не выполнен. Попробуйте ещё раз.');
+                }
             }finally{
                 running=false;paint();onUpdate();
                 if(!closed)recount();
@@ -1285,7 +1289,9 @@ export class UI {
         const title=el('input',{value:draft.title,'aria-label':'Название воспоминания'}),text=el('textarea',{'aria-label':'Текст воспоминания'},draft.text);
         const newer=el('div'),older=el('div'),scroll={old:0,new:0};let version='new';
         const incomplete=()=>draft.truncated||draft.interrupted||draft.synthesisFailed;
-        const editor=this.summaryEditor({text,session:draft.session,type:draft.type,entryId:draft.replaceId,version:draft.replaceVersion,editable:true,
+        const entries=this.e.archive(draft.session).entries, saved=draft.replaceId&&entries.find(entry=>entry.id===draft.replaceId);
+        const number=Number(entryNumber(saved||draft,entries))||null;
+        const editor=this.summaryEditor({text,session:draft.session,type:draft.type,number,entryId:draft.replaceId,version:draft.replaceVersion,editable:true,
             canTranslate:()=>!incomplete()&&!draft.commitId,onUpdate:()=>update()});
         newer.append(field('Название',title),editor.element);
         let originalEditor;
@@ -1397,7 +1403,8 @@ export class UI {
         return this.openRecordPage(editable?'Редактирование воспоминания':entryDisplayTitle(entry,archive.entries),`entry:${entry.id}:${editable}`,(dialog,body)=>{
         const title=el('input',{value:entry.title,'aria-label':'Название записи'}),text=el('textarea',{'aria-label':'Текст записи'},entry.text);title.readOnly=text.readOnly=!editable;
         let saving=false;
-        const editor=this.summaryEditor({text,translation:entry.translation,session,entryId:entry.id,version:entry.version,type:entry.type,editable,onUpdate:()=>updateSave()});
+        const editor=this.summaryEditor({text,translation:entry.translation,session,entryId:entry.id,version:entry.version,type:entry.type,
+            number:Number(entryNumber(entry,archive.entries))||null,editable,onUpdate:()=>updateSave()});
         dialog.addEventListener('close',editor.close,{once:true});
         body.append(field('Название',title),editor.element);
         const range=this.sourceRanges?.get(entry.id),details=el('div',{class:'pv-record-info'}),state=this.viewState?.byId.get(entry.id);
