@@ -2,14 +2,14 @@ import {guardAction,setErrorSink} from './diagnostics-view.js';
 import {describeError,tagError,trace,errorMeta} from './diagnostics.js';
 import {VERSION as UI_VERSION} from './version.js';
 import {presetList,selectPreset,createPreset,renamePreset,deletePreset,restoreBuiltin,exportPreset,importPreset,mergePromptGroups} from './prompt-presets.js';
-import {KEY,defaults,clone,bytes,WARN_ARCHIVE_BYTES,exportArchive,chronological,captureRange,findOverlaps,inspectSources,fingerprint,matchesSourceFingerprint,hasDetachedSources,currentTranslation,selectedMemoryText} from './core.js';
+import {KEY,defaults,clone,bytes,WARN_ARCHIVE_BYTES,exportArchive,chronological,captureRange,findOverlaps,inspectSources,fingerprint,matchesSourceFingerprint,hasDetachedSources,currentTranslation,memoryVersion,selectedMemoryText} from './core.js';
 import {memoryViewState,filterArchive,entryDisplayTitle} from './view-state.js';
 import {LEVELS,childrenIds,hierarchyIndex,entryNumber,relationLabel} from './hierarchy.js';
 import {createBackup,parseBackup,planRestore} from './backup.js';
 import {bounded} from './save-recovery.js';
 import {GenerationView,operationLabel} from './generation-view.js';
 import {validateCompression,compressionValues} from './compression.js';
-import {ContextSavings,countRoleTexts} from './context-savings.js';
+import {ContextSavings} from './context-savings.js';
 import {contentsRanges,contentsTree,messageLabels} from './source-links.js';
 import {OMISSION_KINDS} from './coverage.js';
 import {PANEL_THEMES,panelTheme} from './themes.js';
@@ -355,6 +355,7 @@ export class UI {
         this.workspaceViews.set(JSON.stringify([this.renderSession?.key??null,this.content.dataset.view]),{
             scroll:this.content.scrollTop,overlap:this.content.querySelector('[aria-label="Повторная обработка"]')?.value,
             preview:!!this.content.querySelector('.pv-preview-details[open]'),help:!!this.content.querySelector('.pv-archive-help[open]'),
+            memoryReport:!!this.content.querySelector('.pv-memory-report[open]'),
             openEntries:[...this.content.querySelectorAll('[data-entry-id] .pv-entry-more[open]')].map(n=>n.closest('[data-entry-id]').dataset.entryId),
             openTree:[...this.content.querySelectorAll('[data-parent-entry][open]')].map(n=>n.dataset.parentEntry),maintenance:!!this.content.querySelector('.pv-maintenance[open]'),
             openContents:[...this.content.querySelectorAll('[data-contents-branch][aria-expanded="true"]')].map(node=>node.dataset.contentsBranch),
@@ -366,6 +367,7 @@ export class UI {
         const saved=this.workspaceViews?.get(JSON.stringify([this.renderSession?.key??null,this.tab]));if(!saved)return;
         const overlap=this.content.querySelector('[aria-label="Повторная обработка"]');if(overlap&&[...overlap.options].some(o=>o.value===saved.overlap))overlap.value=saved.overlap;
         const preview=this.content.querySelector('.pv-preview-details');if(preview)preview.open=saved.preview;
+        const report=this.content.querySelector('.pv-memory-report');if(report)report.open=!!saved.memoryReport;
         const help=this.content.querySelector('.pv-archive-help');if(help)help.open=saved.help;
         for(const details of this.content.querySelectorAll('[data-entry-id] .pv-entry-more'))details.open=saved.openEntries.includes(details.closest('[data-entry-id]').dataset.entryId);
         const maintenance=this.content.querySelector('.pv-maintenance');if(maintenance)maintenance.open=!!saved.maintenance;
@@ -418,7 +420,7 @@ export class UI {
             this.restoreView();return;
         }
         const memory=snapshot??await this.memorySnapshot();if(stamp!==this.renderId)return;this.e.assert(session);
-        const archive=this.e.archive(session);this.lastMemory=memory;this.viewState=memoryViewState(archive.entries,memory,[...this.chosen,...this.chaptersChosen]);this.sourceRanges=this.e.orderEntries(archive.entries).ranges;
+        const archive=this.e.archive(session);this.lastMemory=memory;this.recordTokenCounts=new Map();this.viewState=memoryViewState(archive.entries,memory,[...this.chosen,...this.chaptersChosen]);this.sourceRanges=this.e.orderEntries(archive.entries).ranges;
         if(this.rangeChatKey!==this.e.key())this.loadRange();else this.resolveRange();
         this.content.replaceChildren();
         this.panel.querySelector('.pv-chat-name').textContent=`Чат: ${this.e.host.context().chatId}`;
@@ -653,7 +655,8 @@ export class UI {
         const parents=state.parents;
         const badge=el('span',{},state.label);badge.className=`pv-memory-status pv-memory-${state.kind}`;
         const glyph=el('i',{class:'fa-solid '+(state.kind==='active'?'fa-circle':'fa-circle-dot'),'aria-hidden':'true'});badge.prepend(glyph);
-        heading.append(el('h4',{},number),badge);main.append(heading);if(subtitle)main.append(el('p',{class:'pv-record-subtitle'},subtitle));top.append(mark,main);card.append(top);
+        const language=memoryVersion(e).language;
+        heading.append(el('h4',{},number),el('span',{class:'pv-memory-language',title:'Выбранный язык памяти'},language),badge);main.append(heading);if(subtitle)main.append(el('p',{class:'pv-record-subtitle'},subtitle));top.append(mark,main);card.append(top);
         if(parents.length){const links=el('div',{class:'pv-entry-links'});for(const parent of parents){const link=iconButton(relationLabel(parent,archive.entries),()=>this.editEntry(parent,false),'fa-link');link.className='pv-memory-status pv-memory-arc';links.append(link);}main.append(links);}
         if(selectionStatus)heading.append(selectionStatus);
         if(activeView){
@@ -677,7 +680,8 @@ export class UI {
         }
         const range=this.sourceRanges?.get(e.id),location=range?`${range.historical?'Исторические сообщения':'Сообщения'} ${range.start+1}–${range.end+1}`:'Порядок источников требует проверки';
         const status=e.type==='summary'?`${location} · ${e.sources.length} шт.`:`${location} · ${e.type==='arc'?'Глав':'Частей'}: ${childrenIds(e).length}`;
-        const output=this.recordCompression(e)?.values?.after,metadata=el('small',{class:'pv-entry-meta'},`${status} · Версия ${e.version} · ${output===undefined?'Статистика недоступна':'≈ '+output.toLocaleString('ru-RU')+' токенов'}`);main.append(metadata);
+        const metadataLabel=`${status} · Версия ${e.version}`,metadata=el('small',{class:'pv-entry-meta'},metadataLabel);main.append(metadata);
+        this.recordTokenCount(e).then(tokens=>{metadata.textContent=`${metadataLabel} · ≈ ${tokens.toLocaleString('ru-RU')} токенов`;});
         if(state.gate==='blocked')heading.append(el('span',{class:'pv-gate-status'},this.lastMemory.limitExceeded?'Не помещается в лимит':'Не внедряется: блокировка'));
         const details=el('details',{class:'pv-entry-more'}),more=el('summary',{'aria-label':`Дополнительные действия: ${display}`},activeView?'Дополнительно':'···');details.append(more);
         if(state.note)details.append(el('p',{class:'pv-status-note'},state.note));
@@ -754,15 +758,82 @@ export class UI {
         let value=null;try{if(entry.compression){const stats=validateCompression(entry.compression),current=stats.resultHash===fingerprint({name:'compression-result',mes:entry.text});value={stats,current,values:current?compressionValues(stats):null};}}catch{}
         this.statisticsCache.set(entry,{text:entry.text,signature,value});return value;
     }
+    recordTokenCount(entry,cache=this.recordTokenCounts??=new Map()){
+        if(!cache.has(entry.id))cache.set(entry.id,this.e.estimateMemoryText(selectedMemoryText(entry)));
+        return cache.get(entry.id);
+    }
     compressionDetails(entry){
         const details=el('details',{class:'pv-compression','data-statistics-entry':entry.id}),record=this.recordCompression(entry),values=record?.values;
-        details.append(el('summary',{},!values?'Статистика недоступна':`${values.saved<0?'Увеличение объёма':'Сжатие'}: ${values.approximate?'≈ ':''}${values.before.toLocaleString('ru-RU')} → ${values.after.toLocaleString('ru-RU')} токенов`));
+        const summary=el('summary',{},values?'Сжатие':'Статистика недоступна');details.append(summary);
         if(!values){details.append(el('p',{class:'pv-muted'},record&&!record.current?'Текст изменён вне редактора. Сохранённая статистика относится к прежнему тексту.':'Исходный объём для этой записи не сохранялся. Пересчёт старой переписки автоматически не выполняется.'));return details;}
+        this.recordTokenCount(entry).then(tokens=>{summary.textContent=`${tokens>values.before?'Увеличение объёма':'Сжатие'} ≈ ${values.before.toLocaleString('ru-RU')} → ${tokens.toLocaleString('ru-RU')} токенов`;});
+        details.append(el('p',{class:'pv-muted'},'В заголовке указан текущий объём выбранной версии. Ниже сохранённая статистика создания оригинала.'));
         const table=el('table'),body=el('tbody'),prefix=values.approximate?'≈ ':'';
         for(const [title,value]of [['До сжатия',prefix+values.before.toLocaleString('ru-RU')],['После сжатия',prefix+values.after.toLocaleString('ru-RU')],[values.saved<0?'Увеличение объёма':'Сэкономлено',prefix+Math.abs(values.saved).toLocaleString('ru-RU')],[values.saved<0?'Рост':'Сокращение',values.percent===null?'Статистика недоступна':prefix+Math.abs(values.percent).toLocaleString('ru-RU',{maximumFractionDigits:1})+'%']]){const tr=el('tr');tr.append(el('th',{scope:'row'},title),el('td',{},value));body.append(tr);}table.append(body);details.append(table);
         const counter=record.stats.counter;details.append(el('p',{class:'pv-muted'},counter.kind==='estimate'?'Оценка: один токен на четыре символа, одинаковый метод для источника и результата.':`Токенизатор: ${counter.kind==='server'?counter.tokenizer+(counter.model?' · '+counter.model:''):'SillyTavern, выбранная модель'}. Значения обозначены как приблизительные.`));
         if(values.fallback)details.append(el('p',{class:'pv-muted'},`Исходный токенизатор недоступен. Показана одинаковая оценка источника и результата по длине текста. Первоначальный подсчёт источника сохранён: ≈ ${record.stats.sourceTokens.toLocaleString('ru-RU')} токенов.`));
         return details;
+    }
+    memoryReport(session,memory,archive){
+        const report=el('details',{class:'pv-memory-report'}),preview=el('section'),inspection=el('section',{class:'pv-memory-inspection'});
+        preview.append(el('h4',{},'Предпросмотр Memory Echo'));
+        const facts=el('div',{class:'pv-memory-preview-facts'}),block=el('pre',{class:'pv-memory-preview-text'});
+        let text='',version=0;
+        const render=async(snapshot,entries,cache,refreshing=false)=>{
+            const current=++version,available=snapshot.enabled&&!snapshot.blocked;
+            const prepared=available?snapshot.previewText??snapshot.text:'';
+            const active=prepared?snapshot.entries:[];
+            const tokenTask=Promise.all(active.map(entry=>this.recordTokenCount(entry,cache)));
+            if(refreshing)await tokenTask;
+            if(current!==version)return;
+            try{this.e.assert(session);}catch{return;}
+            text=prepared;block.hidden=!text;block.textContent=text;copyText.disabled=!text;
+            const mode=({'-1':'Только макрос','0':'После основного промпта','1':'Внутри чата','2':'Перед основным промптом'})[snapshot.placement];
+            facts.replaceChildren(el('p',{},`${mode??'Режим не определён'} · Записей: ${active.length}`));
+            if(!text){facts.append(el('p',{class:'pv-muted'},!snapshot.enabled?'Передача памяти выключена.':snapshot.blocked?snapshot.reason:'Блок памяти пуст.'));return;}
+            const list=el('ul'),sum=el('p',{class:'pv-muted'});
+            facts.append(list,sum,el('p',{class:'pv-muted'},`Весь блок с оформлением · ≈ ${snapshot.tokens.toLocaleString('ru-RU')} токенов`));
+            const counts=await tokenTask;
+            if(current!==version||!facts.isConnected)return;
+            active.forEach((entry,index)=>list.append(el('li',{},`${entryDisplayTitle(entry,entries)} · ${memoryVersion(entry).language} · ≈ ${counts[index].toLocaleString('ru-RU')} токенов`)));
+            sum.textContent=`Тексты сводок · ≈ ${counts.reduce((total,count)=>total+count,0).toLocaleString('ru-RU')} токенов`;
+        };
+        const copyText=button('Скопировать текст памяти',()=>copy(text));
+        const refresh=button('Обновить',async()=>{
+            refresh.disabled=true;
+            try{this.e.assert(session);const snapshot=await this.e.memory();this.e.assert(session);await render(snapshot,this.e.memoryArchive(session).entries,new Map(),true);}
+            catch(error){this.issue(error,{code:'MEM-005',stage:'tokens',severity:'warning'});}
+            finally{refresh.disabled=false;}
+        });
+        preview.append(facts,row(refresh,copyText),block);
+        report.append(el('summary',{},'Что получает модель'),preview,inspection);
+        this.paintMemoryInspection(inspection,session);
+        render(memory,archive.entries,this.recordTokenCounts);
+        return report;
+    }
+    paintMemoryInspection(section,session){
+        const check=this.memoryInspection?.(session),fragmentOpen=!!section.querySelector('details[open]');
+        section.replaceChildren(el('h4',{},'Последний запрос ролевого чата'));
+        if(!check||check.status==='unavailable'){
+            section.append(el('p',{class:'pv-muted'},'Проверка недоступна. Показан только предпросмотр.'));
+            if(!check)return;
+        }
+        section.append(el('p',{class:'pv-muted'},new Date(check.time).toLocaleString('ru-RU')));
+        if(check.stale)section.append(el('p',{class:'pv-warning'},'Память или её настройки изменились. Проверка устарела до следующего ролевого запроса.'));
+        if(check.status==='absent')section.append(el('p',{},'Память не обнаружена в последнем запросе.'));
+        if(check.status!=='found')return;
+        const list=el('ul');
+        for(const {title,counts}of check.rows){
+            const versions=Object.entries(counts).map(([language,count])=>`${language} · ${count} ${count%10>=2&&count%10<=4&&!(count%100>=12&&count%100<=14)?'раза':'раз'}`);
+            const total=Object.values(counts).reduce((sum,n)=>sum+n,0);
+            list.append(el('li',{},`${title} · ${versions.join(' · ')}${total>1?' · Повтор':''}`));
+        }
+        const fragment=el('details');fragment.append(el('summary',{},'Обнаруженный фрагмент памяти'),el('pre',{},check.fragment));fragment.open=fragmentOpen;
+        section.append(list,fragment);
+    }
+    updateMemoryInspection(){
+        const section=this.content?.querySelector('.pv-memory-inspection');
+        if(section)this.paintMemoryInspection(section,this.isCurrentSession()?this.renderSession:null);
     }
     async memoryView(archive,stamp) {
         const memory=this.lastMemory,state=this.viewState;if(stamp!==this.renderId)return;
@@ -772,8 +843,6 @@ export class UI {
         this.updateMemorySelection();
         this.content.append(this.memoryUsage(memory));
         for(const warning of memory.orderWarnings??[])this.content.append(el('p',{class:'pv-warning'},warning));
-        const quick=row(iconButton('Посмотреть Memory Echo',()=>this.textDialog('Сформированный блок Memory Echo',memory.text||'Блок памяти пуст.'),'fa-book-open'),iconButton('Скопировать',()=>this.act(()=>copy(memory.text||'')),'fa-copy'),iconButton('Обновить',()=>this.act(()=>this.e.refreshMemory()),'fa-rotate'));quick.classList.add('pv-memory-quick');this.content.append(quick);
-        const previews=el('details',{class:'pv-memory-preview'});previews.append(el('summary',{},'Предпросмотр Memory Echo'),el('pre',{},memory.text||'Блок памяти пуст.'));this.content.append(previews);
         const index=hierarchyIndex(archive.entries),covered=new Set(state.current.flatMap(e=>[e.id,...index.descendants(e)])),archived=archive.entries.filter(e=>!covered.has(e.id)),eligible=new Set(archived.map(e=>e.id)),roots=archived.filter(e=>!(index.parents.get(e.id)??[]).some(parent=>eligible.has(parent.id))),displayed=new Set();
         const saved=this.workspaceViews?.get(JSON.stringify([this.renderSession?.key??null,'memory'])),openTree=new Set(saved?.openTree??[]);
         const nodeFor=entry=>{
@@ -787,6 +856,7 @@ export class UI {
             const section=el('section',{class:'pv-memory-section','data-memory-section':name});section.append(el('h3',{},title),el('p',{class:'pv-memory-description'},name==='current'?'В блок входят только активные верхние записи. Вложенные части и главы доступны для просмотра и отдельно повторно не подставляются.':'Сохранённые записи, которые сейчас не участвуют в передаче модели. Статистика каждого уровня хранится отдельно.'));
             if(!entries.length)section.append(el('p',{class:'pv-muted'},name==='current'?'В передаваемом блоке нет активных записей.':'Отдельных архивных записей нет.'));
             for(const entry of entries)section.append(nodeFor(entry));this.content.append(section);
+            if(name==='current')this.content.append(this.memoryReport(this.renderSession,memory,archive));
         }
     }
     updateMemorySelection() {
@@ -1231,8 +1301,8 @@ export class UI {
         const fresh=()=>currentTranslation({text:sourceText(),translation});
         function show(which){view=which;paint();onUpdate();}
         function paint(){
-            const language=originalLanguage(sourceText());
-            originalTab.textContent=language==='ru'?'Русский':language==='en'?'English':'Оригинал';
+            const source=sourceText(),language=originalLanguage(source);
+            originalTab.textContent=language==='en'?'English':language==='ru'||/[А-Яа-яЁё]/u.test(source)?'Русский':'Оригинал';
             originalTab.setAttribute('aria-pressed',String(view==='original'));englishTab.setAttribute('aria-pressed',String(view==='en'));
             originalTab.disabled=englishTab.disabled=locked||running;
             tabs.hidden=!translation;
@@ -1251,7 +1321,7 @@ export class UI {
             if(!source.trim())return;
             tokenTimer=setTimeout(async()=>{
                 try{
-                    const {counts:[a,b],fallback}=await countRoleTexts(this.e.host,other?[source,other]:[source],{timeout:this.e.policy().tokensTimeout});
+                    const [a,b]=await Promise.all((other?[source,other]:[source]).map(value=>this.e.estimateMemoryText(value)));
                     if(closed||epoch!==tokenEpoch||!element.isConnected)return;
                     this.e.assert(session);
                     const n=x=>x.toLocaleString('ru-RU',{maximumFractionDigits:1});
@@ -1259,7 +1329,7 @@ export class UI {
                     const delta=a-b;
                     const difference=!valid||b===undefined?'':delta===0?' · Разницы нет':
                         ` · ${delta>0?'Экономия':'Увеличение'} ≈ ${n(Math.abs(delta))} токенов${a>0?` (${n(100*Math.abs(delta)/a)}%)`:''}`;
-                    metrics.textContent=`${first}: ≈ ${n(a)} токенов${b===undefined?'':` · English: ≈ ${n(b)} токенов`}${difference}${fallback?' · Приблизительная оценка':''}`;
+                    metrics.textContent=`${first}: ≈ ${n(a)} токенов${b===undefined?'':` · English: ≈ ${n(b)} токенов`}${difference}`;
                 }catch{}
             },220);
         };
@@ -1269,7 +1339,8 @@ export class UI {
         return {
             element,sourceText,currentText:()=>view==='en'?english.value:sourceText(),
             get running(){return running;},
-            get language(){return view==='en'&&fresh()?'en':'original';},
+            get canSave(){return view!=='en'||fresh();},
+            get languageLabel(){return view==='en'?'English':originalTab.textContent;},
             value:()=>translation?{...translation,language:view==='en'&&fresh()?'en':'original'}:undefined,
             lock(value){locked=value;paint();},
             replace(value){text.value=value;baseline=text.value;original=value;view='original';translation=undefined;status.textContent='';paint();recount();},
@@ -1332,11 +1403,11 @@ export class UI {
             coverage.className=['possible-omission','unavailable'].includes(status)?'pv-warning':'pv-muted';
             coverage.textContent=coverageText+(coverageText&&edited?' Проверка относилась к версии до правок.':'');
             coverage.hidden=old||!coverage.textContent;
-            const chosen=editor.language==='en'?' · English':editor.value()?' · Оригинал':'';
+            const chosen=editor.value()?' · '+editor.languageLabel:'';
             save.textContent=draft.commitId?'Повторить проверку сохранения':replacement?'Заменить сводку'+chosen:
                 draft.truncated?'Сохранить неполный текст':draft.restoreNumber!=null?`Сохранить главу №${draft.restoreNumber}`+chosen:'Сохранить'+chosen;
             save.hidden=old;
-            save.disabled=busy||replacement&&incomplete();
+            save.disabled=busy||!editor.canSave||replacement&&incomplete();
             leave.hidden=!replacement||!!draft.commitId;
             leave.disabled=busy;
             regen.hidden=old;regen.disabled=busy||!!draft.commitId;
@@ -1426,8 +1497,8 @@ export class UI {
             finally{saving=false;updateSave();}
         },true);
         const updateSave=()=>{
-            save.disabled=saving||editor.running;
-            save.textContent='Сохранить изменения'+(editor.language==='en'?' · English':editor.value()?' · Оригинал':'');
+            save.disabled=saving||editor.running||!editor.canSave;
+            save.textContent='Сохранить изменения · '+editor.languageLabel;
             title.readOnly=!editable||save.disabled;
             editor.lock(saving);
         };

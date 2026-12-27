@@ -2,6 +2,7 @@ import {BUILTIN_PROMPTS} from './builtin-prompts.js';
 import {childrenIds,entryNumber,hierarchyIndex,LEVELS} from './hierarchy.js';
 import {DEFAULT_INJECTION_TEMPLATE} from './placement.js';
 import {validateCompression} from './compression.js';
+import {originalLanguage} from './summary-language.js';
 export const KEY = 'pensieve';
 export const VOLUME_PROMPT='Объедини выбранные части ролевой истории в единый том долгосрочной памяти. Сохрани последовательность событий, причины и последствия, развитие персонажей и отношений, важные факты, тайны, решения, обещания, предметы и незавершённые сюжетные линии. Покажи актуальное состояние истории на конец тома. Удали повторения, сохраняя значимые сведения. Не копируй части механически, не придумывай событий и дат, не меняй хронологию. Используй только предоставленные тексты частей.';
 export const PROMPT_KEY = 'pensieve_active_memory_v1';
@@ -111,11 +112,16 @@ export function importedSourceConflicts(entries,chat) {
 export const translationSourceHash=text=>fingerprint({name:'translation-source',mes:text.replace(/\r\n?/g,'\n')});
 export const currentTranslation=entry=>typeof entry.translation?.text==='string'&&Boolean(entry.translation.text.trim())&&
     typeof entry.text==='string'&&entry.translation.sourceHash===translationSourceHash(entry.text);
-export const selectedMemoryText=entry=>entry.translation?.language==='en'&&currentTranslation(entry)?entry.translation.text:entry.text;
+const usesTranslation=entry=>entry.translation?.language==='en'&&currentTranslation(entry);
+export function memoryVersion(entry) {
+    if(usesTranslation(entry))return {text:entry.translation.text,language:'EN'};
+    return {text:entry.text,language:originalLanguage(entry.text)==='en'?'EN':'RU'};
+}
+export const selectedMemoryText=entry=>usesTranslation(entry)?entry.translation.text:entry.text;
 
 export function validateTranslation(value) {
-    if(!value||!['original','en'].includes(value.language)||typeof value.sourceHash!=='string'||!/^[a-f0-9]{32}$/.test(value.sourceHash))throw Error('Повреждены сведения о переводе воспоминания.');
-    return {text:requireText(value.text,'английский перевод'),sourceHash:value.sourceHash,language:value.language};
+    if(!value||value.language!==undefined&&!['original','en'].includes(value.language)||typeof value.sourceHash!=='string'||!/^[a-f0-9]{32}$/.test(value.sourceHash))throw Error('Повреждены сведения о переводе воспоминания.');
+    return {text:requireText(value.text,'английский перевод'),sourceHash:value.sourceHash,language:value.language??'original'};
 }
 
 export function translationForSave(text,value) {

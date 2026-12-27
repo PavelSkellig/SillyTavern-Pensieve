@@ -1,6 +1,6 @@
 import {trace,tagError,errorMeta} from './diagnostics.js';
 import {normalisePromptPresets,mergePromptGroups} from './prompt-presets.js';
-import {DEFAULT_INJECTION_TEMPLATE} from './placement.js';
+import {automaticMemory,DEFAULT_INJECTION_TEMPLATE} from './placement.js';
 import {KEY, defaults, emptyArchive, clone, bytes, MAX_ARCHIVE_BYTES, WARN_ARCHIVE_BYTES, captureRange, sourceRecord, chapterRangeKey, chapterSourceKey, fingerprint, matchesSourceFingerprint, inspectSources, findOverlaps, chronological, memoryText, memoryEntries, memoryConflicts, reviseEntry, mergeArchives, resolveImportedChapterNumbers} from './core.js';
 import {narrativeOrder} from './order.js';
 import {childrenIds,hierarchyIndex,LEVELS,entryNumber,nextNumber} from './hierarchy.js';
@@ -8,7 +8,7 @@ import {parseBackup,planRestore,validatePromptGroups,validateBackupSettings} fro
 import {importedSourceConflicts,hasDetachedSources,selectedMemoryText,translationForSave,translationSourceHash} from './core.js';
 import {memorySources,stripMemorySources} from './source-links.js';
 import {SAVE_POLICY,bounded,verifyWrite,SaveJournal,archiveStamp,sameSavedValue,archiveBody,captureSourceState,sourceProof,matchesSourceProof,sourceOutcome,chatStamp,deletionChatStamp,exclusionAfterDeletion} from './save-recovery.js';
-import {createCompression,editCompression} from './compression.js';
+import {createCompression,editCompression,estimateTokens} from './compression.js';
 import {appendContinuation,continuationRequest,distinctParagraphs,inputBudget,planSegments,SEGMENT_PROMPT,SYNTHESIS_PROMPT} from './generation.js';
 import {parseCoverage,planCoverage} from './coverage.js';
 import {originalLanguage,planTranslation,translationResponse,TRANSLATION_PROMPT} from './summary-language.js';
@@ -41,8 +41,25 @@ export class Engine {
         if(s.key!==this.key(c)||s.chat!==c.chat||s.metadata!==c.chatMetadata)throw tagError(Error('Чат изменился. Операция остановлена; вернитесь в исходный чат.'),{code:'MEM-001',stage:'chat',reason:'chat-changed'});
     }
     archive(s=this.session()) {return s.metadata[KEY]??emptyArchive(s.key);}
-    async run(fn,{allowOutstanding=false}={}) {
+    memoryArchive(s) {return this.editWrite?.metadata===s.metadata?this.editWrite.archive:this.archive(s);}
+    memoryStamp(s) {
+        const {enabled,inject,position,depth,role,template,pastNoteEnabled,pastNote,tokenLimit}=this.settings();
+        return fingerprint({name:'memory',mes:JSON.stringify([s?this.memoryArchive(s).revision:null,enabled,inject,position,depth,role,template,pastNoteEnabled,pastNote,tokenLimit])});
+    }
+    countMemoryText(text) {
+        if(!text)return Promise.resolve(0);
+        return bounded(async()=>{
+            const tokens=await this.host.count(text);
+            if(!Number.isFinite(tokens)||tokens<=0)throw tagError(Error('Недоступен подсчёт токенов памяти.'),{code:'MEM-005',stage:'tokens',reason:'count-invalid'});
+            return Math.ceil(tokens);
+        },this.policy().tokensTimeout);
+    }
+    async estimateMemoryText(text) {
+        try{return await this.countMemoryText(text);}catch{return estimateTokens(text);}
+    }
+    async run(fn,{allowOutstanding=false,allowUnconfirmedEdit=false}={}) {
         const current=this.optionalSession();if(!allowOutstanding&&current&&this.nativeWrites.has(this.recovery.key(current.key)))throw this.receiptError();
+        if(!allowUnconfirmedEdit&&current&&this.unconfirmedEdits?.has(current.metadata))throw this.editSaveError();
         if(this.busy)throw tagError(Error('Другая операция уже выполняется. Дождитесь её завершения.'),{code:'INT-003',stage:'handler',reason:'busy'});
         this.busy=true;this.cancelled=false;this.cancelReason='cancel-user';this.diagnosticState='running';this.setOperation({state:'running',stage:'running',outcome:null,attempt:0,lastCheck:null,type:null,title:null,entryId:null,recordConfirmed:false});
         try{return await fn();}catch(error){if(this.operation.state!=='waiting')this.setOperation({state:this.cancelled?'canceled':'error'});throw tagError(error,{snapshot:{generation:this.diagnosticState}});}finally{this.activeReceipt=null;this.saveGuard=null;this.busy=false;this.cancelled=false;this.diagnosticState='idle';this.setOperation({state:['running','saving','confirming','recovering'].includes(this.operation.state)?this.operation.outcome==='saved'?'saved':'idle':this.operation.state});try{this.host.refresh?.();}catch(error){this.host.report?.(error,{code:'UI-001',stage:'ui',operation:'ui',severity:'warning'});}if(this.reconcileQueued){this.reconcileQueued=false;queueMicrotask(()=>this.requestReconciliation());}}
@@ -454,6 +471,7 @@ export class Engine {
     }
     async persist(s,archive,verify=null) {
         this.assert(s);const note=this.activeReceipt;
+        if(this.unconfirmedEdits?.has(s.metadata))throw this.editSaveError();
         if(note)this.guardWrite(s,archive,note);
         if(note?.intent==='restore'){note.archive=clone(archive);note.archive.owner=s.key;note.archive.pending??={type:'restore',entryId:note.entryId,operationId:note.operationId};await this.keepReceipt(s,note);this.guardWrite(s,archive,note);}
         if(bytes(archive)>MAX_ARCHIVE_BYTES&&bytes(archive)>=bytes(this.archive(s)))throw Error('Архив достиг 20 MiB. Экспортируйте его и освободите место перед добавлением.');
@@ -761,15 +779,53 @@ export class Engine {
         });
     }
     compressionOptions(){return {host:this.host,bounded,timeout:this.policy().tokensTimeout,hash:text=>fingerprint({name:'compression-result',mes:text})};}
+    editSaveError(error) {
+        return tagError(error??Error('Сохранение правки ещё не подтверждено. Повторите сохранение для проверки сервера или откройте чат заново.'),{code:'DATA-008',stage:'save',reason:'save-unconfirmed',operation:'archive-edit'});
+    }
     edit(id,patch,{session,version}={}) {
-        return this.change(async(a,s)=>{
+        return this.run(async()=>{
+            const s=this.session(),key=s.metadata;
             if(session)this.assert(session);
+            this.unconfirmedEdits??=new WeakMap();
+            const pending=this.unconfirmedEdits.get(key);
+            if(pending){
+                let disk;
+                try{disk=await bounded(()=>this.host.read(),this.policy().readTimeout);this.assert(s);}
+                catch(error){throw this.editSaveError(error);}
+                const saved=disk.metadata?.[KEY]??emptyArchive(s.key);
+                if(!sameSavedValue(this.archive(s),pending.previous))throw this.editSaveError();
+                if(sameSavedValue(saved,pending.candidate)){
+                    s.metadata[KEY]=saved;
+                    this.unconfirmedEdits.delete(key);
+                    await this.refreshMemory();
+                    const entry=saved.entries.find(e=>e.id===id),translation=translationForSave(patch.text,Object.hasOwn(patch,'translation')?patch.translation:entry?.translation);
+                    if(entry&&id===pending.id&&entry.title===patch.title&&entry.text===patch.text&&sameSavedValue(entry.translation,translation))return saved;
+                    throw Error('Сервер уже сохранил предыдущую правку. Откройте запись заново.');
+                }
+                if(!sameSavedValue(saved,pending.previous))throw this.editSaveError();
+                this.unconfirmedEdits.delete(key);
+            }
+            const stored=s.metadata[KEY],previous=this.archive(s),before=archiveStamp(previous),a=clone(previous);
+            if(a.pending||await this.pendingReceipt(s))throw Error('Сначала завершите незавершённую операцию.');
             const current=a.entries.find(e=>e.id===id);
             if(!current||version!==undefined&&current.version!==version)throw Error('Запись изменилась или удалена. Откройте её заново.');
             const compression=current.compression?await editCompression(current.compression,patch.text,this.compressionOptions()):null;
             this.assert(s);
+            if(before!==archiveStamp(this.archive(s)))throw Error('Архив изменился во время операции. Повторите действие.');
             const entry=reviseEntry(a.entries,id,patch);if(compression)entry.compression=compression;
-        });
+            this.editWrite={metadata:s.metadata,archive:previous};
+            try{await this.persist(s,a);}
+            catch(error){
+                if(s.metadata[KEY]===a){
+                    if(stored)s.metadata[KEY]=stored;else delete s.metadata[KEY];
+                    this.unconfirmedEdits.set(key,{id,previous:clone(previous),candidate:clone(a)});
+                    throw this.editSaveError(error);
+                }
+                throw error;
+            }finally{this.editWrite=null;}
+            await this.refreshAfterSave(s,entry);
+            return a;
+        },{allowUnconfirmedEdit:true});
     }
     toggle(id,active) {return this.change(a=>{const e=a.entries.find(e=>e.id===id);if(!e)throw Error('Запись не найдена.');if(e.type==='volume'){const covered=hierarchyIndex(a.entries).descendants(e);for(const child of a.entries)if(covered.has(child.id))child.active=false;}e.active=active;});}
     disableAll() {return this.change(a=>a.entries.forEach(e=>e.active=false));}
@@ -994,7 +1050,7 @@ export class Engine {
             const baseline=await this.backupBaseline(s),stamp=JSON.stringify([s.metadata[KEY]??null,settings]),previousArchive=clone(s.metadata[KEY]),hadArchive=Object.hasOwn(s.metadata,KEY);
             const plan=planRestore(current,file,{targetKey:s.key,mode,activate:options.activate===true,uuid:()=>this.host.uuid(),chat:s.chat});
             if(options.activate){
-                const ordered=narrativeOrder(memoryEntries(plan.archive.entries),plan.archive.entries,s.chat),text=memoryText(plan.archive.entries,candidateSettings,ordered.entries),tokens=await bounded(()=>this.host.count(text),this.policy().tokensTimeout);this.assert(s);
+                const ordered=narrativeOrder(memoryEntries(plan.archive.entries),plan.archive.entries,s.chat),text=memoryText(plan.archive.entries,candidateSettings,ordered.entries),tokens=await this.countMemoryText(automaticMemory(text,candidateSettings)||text);this.assert(s);
                 const limits=this.host.limits();if(memoryConflicts(plan.archive.entries,s.key).length)throw Error('Восстановление активности создаёт пересечения памяти. Восстановите записи без активности.');
                 if(importedSourceConflicts(plan.archive.entries,s.chat).length)throw Error('В текущем чате уже есть исходные сообщения копии. Восстановите без активности или сначала вручную исключите эти сообщения штатными средствами SillyTavern.');
                 if(!Number.isFinite(tokens)||tokens>candidateSettings.tokenLimit||text&&(!Number.isFinite(limits.context)||tokens>=limits.context))throw Error('Активная копия превышает лимит токенов или контекст модели. Восстановите без активности либо измените лимит.');
@@ -1033,17 +1089,19 @@ export class Engine {
         },{allowOutstanding:true});
     }
     async memory() {
-        const s=trace({code:'MEM-001',stage:'chat'},()=>this.session()),settings=this.settings(),entries=trace({code:'MEM-002',stage:'active'},()=>this.archive(s).entries),archive=this.archive(s);
+        const s=trace({code:'MEM-001',stage:'chat'},()=>this.session()),settings=this.settings(),archive=this.memoryArchive(s),entries=archive.entries;
         const active=trace({code:'MEM-003',stage:'hierarchy'},()=>memoryEntries(entries));
         const ordered=trace({code:'MEM-003',stage:'hierarchy'},()=>narrativeOrder(active,entries,s.chat));
         const text=trace({code:'MEM-004',stage:'content'},()=>memoryText(entries,settings,ordered.entries));
-        const tokens=await trace({code:'MEM-005',stage:'tokens'},()=>this.host.count(text));this.assert(s);
+        const previewText=automaticMemory(text,settings)||text;
+        const tokens=await trace({code:'MEM-005',stage:'tokens'},()=>this.countMemoryText(previewText));
+        this.assert(s);
         const sources=trace({code:'MEM-008',stage:'sources'},()=>memorySources(entries,s.chat,s.key,ordered.entries));
         const conflicts=trace({code:'MEM-003',stage:'hierarchy'},()=>memoryConflicts(entries,s.key)),sourceConflicts=trace({code:'MEM-008',stage:'sources'},()=>importedSourceConflicts(entries,s.chat).filter(c=>!sources.episodes.has(c.entryId))),enabled=settings.enabled&&settings.inject;
         const limits=trace({code:'MEM-005',stage:'tokens'},()=>this.host.limits()),modelOverflow=!!text&&(!Number.isFinite(limits.context)||tokens>=limits.context);
-        const blocked=enabled&&(!!this.restoring||!!archive.pending||sourceConflicts.length>0||tokens>settings.tokenLimit||conflicts.length>0||!Number.isFinite(tokens)||modelOverflow);
-        const diagnostic=this.restoring||archive.pending?{code:'MEM-002',stage:'active',reason:'pending'}:sourceConflicts.length?{code:'MEM-010',stage:'sources',reason:'source-duplicate'}:conflicts.length?{code:'MEM-010',stage:'hierarchy',reason:'memory-overlap'}:!Number.isFinite(tokens)?{code:'MEM-005',stage:'tokens',reason:'count-invalid'}:!Number.isFinite(limits.context)?{code:'MEM-005',stage:'tokens',reason:'limits-unavailable'}:modelOverflow?{code:'MEM-005',stage:'tokens',reason:'context-local'}:{code:'MEM-005',stage:'tokens',reason:'memory-limit'};
-        return {text,tokens,conflicts,sourceConflicts,sourceIds:sources.ids,sourceEpisodes:sources.episodes,blocked,enabled,diagnostic,placement:Number(settings.position),limitExceeded:tokens>settings.tokenLimit||modelOverflow,entries:ordered.entries,orderWarnings:ordered.warnings,reason:this.restoring?'Восстановление памяти ожидает подтверждения сохранения.':archive.pending?'Есть незавершённая операция памяти. Завершите её или восстановите исходники в настройках.':sourceConflicts.length?'Восстановленная память повторяет исходные сообщения текущего чата. Отключите её или вручную исключите эти сообщения штатными средствами SillyTavern.':conflicts.length?'Активные воспоминания пересекаются. Отключите дублирующую запись.':modelOverflow?'Активная память с резервом ответа не помещается в контекст текущей модели. Отключите часть записей либо увеличьте лимит.':`Память занимает ≈${tokens} токенов при лимите ${settings.tokenLimit}. Отключите часть записей или увеличьте лимит.`};
+        const blocked=enabled&&(!!this.restoring||!!archive.pending||sourceConflicts.length>0||tokens>settings.tokenLimit||conflicts.length>0||modelOverflow);
+        const diagnostic=this.restoring||archive.pending?{code:'MEM-002',stage:'active',reason:'pending'}:sourceConflicts.length?{code:'MEM-010',stage:'sources',reason:'source-duplicate'}:conflicts.length?{code:'MEM-010',stage:'hierarchy',reason:'memory-overlap'}:!Number.isFinite(limits.context)?{code:'MEM-005',stage:'tokens',reason:'limits-unavailable'}:modelOverflow?{code:'MEM-005',stage:'tokens',reason:'context-local'}:{code:'MEM-005',stage:'tokens',reason:'memory-limit'};
+        return {text,previewText,tokens,conflicts,sourceConflicts,sourceIds:sources.ids,sourceEpisodes:sources.episodes,blocked,enabled,diagnostic,placement:Number(settings.position),limitExceeded:tokens>settings.tokenLimit||modelOverflow,entries:ordered.entries,orderWarnings:ordered.warnings,reason:this.restoring?'Восстановление памяти ожидает подтверждения сохранения.':archive.pending?'Есть незавершённая операция памяти. Завершите её или восстановите исходники в настройках.':sourceConflicts.length?'Восстановленная память повторяет исходные сообщения текущего чата. Отключите её или вручную исключите эти сообщения штатными средствами SillyTavern.':conflicts.length?'Активные воспоминания пересекаются. Отключите дублирующую запись.':modelOverflow?'Активная память с резервом ответа не помещается в контекст текущей модели. Отключите часть записей либо увеличьте лимит.':`Память занимает ≈${tokens} токенов при лимите ${settings.tokenLimit}. Отключите часть записей или увеличьте лимит.`};
     }
     async prepareContext(request,type='normal',{deferDelivery=false}={}) {
         const s=this.optionalSession();if(!s)return this.refreshMemory();
@@ -1063,7 +1121,7 @@ export class Engine {
         this.host.inject('');
         this.memoryTask=(async()=>{
             const s=this.optionalSession();if(!s)return {text:'',tokens:0,enabled:false,blocked:false,entries:[]};
-            const stamp=()=>JSON.stringify([this.archive(s).revision,this.settings()]);
+            const stamp=()=>this.memoryStamp(s);
             let memory,before;
             do {before=stamp();memory=await this.memory();this.assert(s);if(epoch!==this.memoryEpoch)return this.memoryTask;}while(before!==stamp());
             this.memorySnapshot={memory,session:s,stamp:stamp()};
@@ -1073,7 +1131,7 @@ export class Engine {
     }
     peekMemory() {
         const cached=this.memorySnapshot;if(!cached)return null;
-        try{this.assert(cached.session);if(cached.stamp!==JSON.stringify([this.archive(cached.session).revision,this.settings()]))return null;}catch{return null;}
+        try{this.assert(cached.session);if(cached.stamp!==this.memoryStamp(cached.session))return null;}catch{return null;}
         return cached.memory;
     }
     orderEntries(entries=null) {const s=this.session(),all=this.archive(s).entries;return narrativeOrder(entries??chronological(all),all,s.chat);}

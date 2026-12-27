@@ -29,7 +29,10 @@ export function boot(){
         };
         const ui=new UI(engine);ui.diagnosticsView=view;
         view.onNotice=entry=>ui.collapseErrorViews(entry);view.onVisibility=visible=>{ui.diagnosticsNoticeActive=visible;ui.syncOperationDock();};
-        try{echo=await trace({code:'MEM-011',stage:'registration',operation:'startup'},()=>installMemoryEcho(engine));}
+        try{
+            echo=await trace({code:'MEM-011',stage:'registration',operation:'startup'},()=>installMemoryEcho(engine,{onInspection:()=>ui.updateMemoryInspection()}));
+            ui.memoryInspection=session=>echo.inspection(session);
+        }
         catch(error){diagnostics.report(error,{code:'MEM-011',stage:'registration',operation:'startup'});}
         context().eventSource.on(context().eventTypes.CHAT_CHANGED,()=>engine.requestReconciliation());
         engine.requestReconciliation();

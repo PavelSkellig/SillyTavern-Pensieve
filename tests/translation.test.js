@@ -38,6 +38,32 @@ test('translation uses edited summary only, stays pending until saved, and round
     assert.equal(updated.history.at(-1).translation.language,'en');
 });
 
+test('an unconfirmed language edit retains the previous memory and checks the server before writing again',async()=>{
+    for(const committed of [false,true]){
+        const f=saveFixture(),{e,c}=f,draft=await e.generateSummary(0,1);
+        const en={...translation,sourceHash:translationSourceHash(original)};
+        const entry=await e.saveDraft(draft,{title:draft.title,text:original,translation:{...en,language:'original'}});
+        const patch={title:entry.title,text:entry.text,translation:en},options={session:e.session(),version:entry.version};
+        f.write=()=>{
+            if(committed)f.disk=clone({metadata:c.chatMetadata,messages:c.chat});
+            throw Error('Lost save response');
+        };
+        f.read=()=>{throw Error('Offline');};
+        await assert.rejects(()=>e.edit(entry.id,patch,options));
+        assert.equal(selectedMemoryText(e.archive().entries[0]),original);
+        assert.ok((await e.memory()).text.includes(original));
+        const attempted=f.writes;
+        await assert.rejects(()=>e.edit(entry.id,patch,options));
+        assert.equal(f.writes,attempted);
+        f.write=null;f.read=null;
+        await e.edit(entry.id,patch,options);
+        assert.equal(f.writes,attempted+(committed?0:1));
+        assert.equal(e.archive().entries[0].version,entry.version+1);
+        assert.ok((await e.memory()).text.includes(english));
+        assert.equal(e.archive().entries[0].id,entry.id);
+    }
+});
+
 test('incomplete translations and replacements leave both saved languages intact',async()=>{
     const {e,host,c}=saveFixture(),draft=await e.generateSummary(0,1);
     const entry=await e.saveDraft(draft,{title:draft.title,text:original,translation:{...translation,sourceHash:translationSourceHash(original)}});
@@ -75,6 +101,29 @@ test('collections send one selected language per source, and translations cannot
     reply({text:english,finish:'stop'});
     await assert.rejects(translating);
     assert.equal(e.archive().entries.length,0);
+});
+
+test('a bilingual chapter and part are replaced by one selected volume in memory',async()=>{
+    const {e,host}=saveFixture(),chapters=[];
+    for(const index of [0,2,4,6]){
+        const draft=await e.generateSummary(index,index+1),text=`Глава RU ${index}`,en=`Chapter EN ${index}`;
+        chapters.push(await e.saveDraft(draft,{title:draft.title,text,translation:{text:en,language:'en',sourceHash:translationSourceHash(text)}}));
+    }
+    const inputs=[];
+    host.generate=async(_prompt,text)=>{inputs.push(text);return {text:'Новая сводка.',finish:'stop'};};
+    const parts=[];
+    for(const [index,children]of [chapters.slice(0,2),chapters.slice(2)].entries()){
+        const draft=await e.generateArc(children.map(entry=>entry.id)),text=`Часть RU ${index}`,en=`Part EN ${index}`;
+        parts.push(await e.saveDraft(draft,{title:draft.title,text,translation:{text:en,language:'en',sourceHash:translationSourceHash(text)}}));
+    }
+    const draft=await e.generateVolume(parts.map(entry=>entry.id)),text='Том RU',en='Volume EN';
+    const volume=await e.saveDraft(draft,{title:draft.title,text,translation:{text:en,language:'en',sourceHash:translationSourceHash(text)}});
+    assert.ok(inputs.some(input=>input.includes('Chapter EN 0')&&input.includes('Chapter EN 2')&&!input.includes('Глава RU')));
+    assert.ok(inputs.some(input=>input.includes('Part EN 0')&&input.includes('Part EN 1')&&!input.includes('Часть RU')));
+    const memory=await e.memory();
+    assert.deepEqual(memory.entries.map(entry=>entry.id),[volume.id]);
+    assert.ok(memory.text.includes(en)&&!memory.text.includes(text)&&!memory.text.includes('Part EN')&&!memory.text.includes('Chapter EN'));
+    assert.equal(e.archive().entries.length,7);
 });
 
 test('a provider without a finish reason can confirm a complete translation in its response',async()=>{

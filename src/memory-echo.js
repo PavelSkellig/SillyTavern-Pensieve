@@ -4,6 +4,7 @@ import {MEMORY_ECHO,automaticMemory} from './placement.js';
 import {memorySources} from './source-links.js';
 import {PromptEnvelope} from './prompt-envelope.js';
 import {LITERAL_PROMPT} from './host.js';
+import {inspectMemoryRequest} from './memory-request.js';
 
 const REQUEST=Symbol('pensieve-request');
 const hasEcho=text=>new RegExp(MEMORY_ECHO.source,'i').test(text??'');
@@ -11,11 +12,30 @@ const usable=m=>m?.enabled&&!m.blocked&&!!m.text;
 const promptKey=data=>Array.isArray(data.messages)?'messages':typeof data.input==='string'?'input':'prompt';
 const mapText=(prompt,fn)=>typeof prompt==='string'?fn(prompt):prompt.map(m=>({...m,content:typeof m.content==='string'?fn(m.content):Array.isArray(m.content)?m.content.map(p=>p?.type==='text'?{...p,text:fn(p.text)}:p):m.content}));
 const textOf=x=>typeof x==='string'?x:JSON.stringify(x);
+const roleplayTypes=new Set(['normal','continue','regenerate','swipe','impersonate']);
 /** Native assembly stays unmodified; temporary envelopes exist only inside the final resolver. */
 export class MemoryEcho {
-    constructor(engine,{onError=()=>{}}={}){this.engine=engine;this.host=engine.host;this.jobs=[];this.guardErrors=new WeakMap();this.onError=onError;}
+    constructor(engine,{onError=()=>{},onInspection=()=>{}}={}){this.engine=engine;this.host=engine.host;this.jobs=[];this.guardErrors=new WeakMap();this.onError=onError;this.onInspection=onInspection;}
     get job(){return this.jobs.at(-1);}
-    stamp(s){return JSON.stringify([s?this.engine.archive(s).revision:null,this.engine.settings()]);}
+    stamp(s){return this.engine.memoryStamp(s);}
+    inspection(session){
+        const checked=this.lastInspection;
+        if(!checked||checked.key!==session?.key)return null;
+        return {...checked.result,time:checked.time,stale:checked.stamp!==this.stamp(session)};
+    }
+    recordInspection(job,data=null){
+        if(!job?.session||!roleplayTypes.has(job.type)||job.invalidated||this.engine.busy)return;
+        try{
+            this.engine.assert(job.session);
+            let result={status:'unavailable'};
+            if(data&&job.delivery&&job.stamp===this.stamp(job.session)){
+                try{result=inspectMemoryRequest(data,job.memory.entries??[],this.engine.memoryArchive(job.session).entries,job.delivery.delivered);}catch{}
+            }
+            this.lastInspection={key:job.session.key,stamp:job.stamp,time:Date.now(),result};
+            job.inspected=true;
+            this.onInspection();
+        }catch{/* The evidence view must never interfere with native generation. */}
+    }
     assert(job){
         if(job.invalidated)throw tagError(Error('Чат изменился во время сборки памяти. Повторите запрос.'),{code:'MEM-001',stage:'chat',reason:'chat-changed'});
         if(job.session)this.engine.assert(job.session);
@@ -26,7 +46,12 @@ export class MemoryEcho {
         if(this.attached)return;this.attached=true;trace({code:'MEM-011',stage:'registration',operation:'startup'},()=>registerMacro(()=>this.macro()));
         const {eventSource:events,eventTypes:t}=this.host.context();
         const critical=new Set([t.GENERATE_BEFORE_COMBINE_PROMPTS,t.GENERATE_AFTER_COMBINE_PROMPTS,t.GENERATE_AFTER_DATA,t.CHAT_COMPLETION_SETTINGS_READY]);
-        const listen=(event,handler)=>events.on(event,(...args)=>{const failed=error=>critical.has(event)?this.fail(tagError(error,{code:'MEM-009',stage:'handoff'}),this.job,args[0]):this.host.report?.(error,{code:'INT-002',stage:'handler',operation:'context',severity:'warning'});try{const result=handler(...args);return result&&typeof result.then==='function'?Promise.resolve(result).catch(failed):result;}catch(error){return failed(error);}});
+        const listen=(event,handler)=>{
+            if(!event)return;
+            const listener=(...args)=>{const failed=error=>critical.has(event)?this.fail(tagError(error,{code:'MEM-009',stage:'handoff'}),this.job,args[0]):this.host.report?.(error,{code:'INT-002',stage:'handler',operation:'context',severity:'warning'});try{const result=handler(...args);return result&&typeof result.then==='function'?Promise.resolve(result).catch(failed):result;}catch(error){return failed(error);}};
+            events.on(event,listener);
+            return listener;
+        };
         listen(t.GENERATE_BEFORE_COMBINE_PROMPTS,data=>this.captureFrames(data));
         listen(t.GENERATE_AFTER_COMBINE_PROMPTS,async data=>{
             if(data.dryRun||this.engine.busy)return;
@@ -36,7 +61,7 @@ export class MemoryEcho {
             if(normal||job?.request&&this.host.context().mainApi==='openai')return;
             try{await this.finalizeRaw(data);}catch(error){return this.fail(error,null,data);}
         });
-        listen(t.GENERATE_AFTER_DATA,async(data,dryRun)=>{
+        const nativeData=listen(t.GENERATE_AFTER_DATA,async(data,dryRun)=>{
             const job=this.job;
             try{
                 if(dryRun){await this.finalizeRaw(data);return;}
@@ -44,21 +69,27 @@ export class MemoryEcho {
                 if(job.invalidated){if(job.envelope&&textOf(data[promptKey(data)])?.includes(job.envelope.prefix))this.blockPacket(data);return;}
                 if(this.host.context().mainApi==='openai'&&Array.isArray(data.prompt)){this.tagPacket(data,job);return;}
                 await this.finalize(data,false,job);
+                if(this.host.context().mainApi==='textgenerationwebui')this.recordInspection(job,data);
                 this.tagPacket(data,job);
             }catch(error){return this.fail(error,job,data);}
         });
-        listen(t.CHAT_COMPLETION_SETTINGS_READY,async data=>{
+        const cc=listen(t.CHAT_COMPLETION_SETTINGS_READY,async data=>{
             if(data.messages?.some(m=>m[LITERAL_PROMPT]))return;
             const active=this.job;
             const job=data.messages?.find(m=>m[REQUEST])?.[REQUEST]??(active?.failed||active?.envelope&&textOf(data.messages)?.includes(active.envelope.prefix)?active:null);
             try{
                 if(job?.failed){this.blockPacket(data);return;}
-                if(job){this.assert(job);await this.finalize(data,false,job);}else await this.finalizeRaw(data);
+                if(job){this.assert(job);await this.finalize(data,false,job);this.recordInspection(job,data);}else await this.finalizeRaw(data);
             }catch(error){return this.fail(error,job,data);}finally{this.releasePacket(job,data);}
+        });
+        listen(t.GENERATION_STARTED,(_type,_options,dryRun)=>{
+            if(dryRun)return;
+            if(cc)events.makeLast?.(t.CHAT_COMPLETION_SETTINGS_READY,cc);
+            if(nativeData)events.makeLast?.(t.GENERATE_AFTER_DATA,nativeData);
         });
         listen(t.GENERATION_ENDED,()=>this.end());
         listen(t.GENERATION_STOPPED,()=>{if(this.job)this.job.invalidated=true;});
-        listen(t.CHAT_CHANGED,()=>{for(const j of this.jobs)j.invalidated=true;this.jobs=[];this.host.inject('');});
+        listen(t.CHAT_CHANGED,()=>{for(const j of this.jobs)j.invalidated=true;this.jobs=[];this.lastInspection=null;this.host.inject('');try{this.onInspection();}catch{}});
     }
     // ST substitutes the live greeting even for Prompt Manager dry runs. Keep it literal.
     // The supported final prompt boundaries expand it, once per outgoing request.
@@ -135,7 +166,7 @@ export class MemoryEcho {
             output=output.filter(m=>!(m.tool_call_id&&ids.has(m.tool_call_id))&&!m.tool_calls?.some(t=>ids.has(t.id)));
         }
         if(delivered&&job.session){
-            const ids=trace({code:'MEM-008',stage:'sources',operation:'context'},()=>memorySources(this.engine.archive(job.session).entries,job.session.chat,job.session.key,job.memory.entries).ids);
+            const ids=trace({code:'MEM-008',stage:'sources',operation:'context'},()=>memorySources(this.engine.memoryArchive(job.session).entries,job.session.chat,job.session.key,job.memory.entries).ids);
             if([...job.memory.sourceIds].some(id=>!ids.has(id)))throw tagError(Error('Исходные сообщения изменились во время сборки памяти. Повторите запрос.'),{code:'MEM-008',stage:'sources',reason:'source-changed'});
             const assembled=Array.isArray(output)?output.map(message=>typeof message.content==='string'?message.content:Array.isArray(message.content)?message.content.filter(part=>part?.type==='text').map(part=>part.text).join(''):'').join('\n'):output;
             const after=await trace({code:'MEM-005',stage:'tokens',operation:'context'},()=>this.host.count(assembled));this.assert(job);const l=this.host.limits();
@@ -150,7 +181,7 @@ export class MemoryEcho {
     }
     async finalize(data,_dryRun=false,job=this.job){
         if(!job)return this.finalizeRaw(data);
-        const result=await this.resolve(data,job);if(!result?.delivered&&job.memory.failure)this.host.report?.(job.memory.failure,{operation:'context',severity:'warning',snapshot:{macroUsed:false,generation:'running'}});job.finalized=true;job.result=result;return result;
+        const result=await this.resolve(data,job);if(!result?.delivered&&job.memory.failure)this.host.report?.(job.memory.failure,{operation:'context',severity:'warning',snapshot:{macroUsed:false,generation:'running'}});job.finalized=true;job.delivery=result&&{delivered:result.delivered};return result;
     }
     async finalizeRaw(data){
         const key=promptKey(data);if(typeof data[key]==='string'&&this.job?.envelope&&data[key].includes(this.job.envelope.prefix))throw tagError(Error('Служебные границы источников не были обработаны.'),{code:'MEM-006',stage:'macro',reason:'envelope'});if(!hasEcho(textOf(data[key]??'')+textOf([data.assistant_prefill??'',data.negative_prompt??''])))return;
@@ -161,6 +192,7 @@ export class MemoryEcho {
     }
     async fail(error,job=this.job,data=null){
         error=this.guardErrors.get(error)??error;if(job){job.finalized=true;job.failed=true;job.failure=error;}
+        this.recordInspection(job);
         const record=this.host.report?.(error,{operation:'context',status:'blocked',snapshot:{macroUsed:job?.usedMacro??null,generation:'running'}});
         // Native EventEmitter swallows errors. Serialization also fails closed if Stop itself fails.
         try{this.tagPacket(data,job);}catch{}this.blockPacket(data,error);
@@ -172,7 +204,7 @@ export class MemoryEcho {
     tagPacket(data,job){if(!job||this.host.context().mainApi!=='openai'||!Array.isArray(data?.prompt))return;const list=data.prompt;for(let i=0;i<list.length;i++){const m=list[i];if(!m||typeof m!=='object')continue;try{m[REQUEST]=job;}catch{try{list[i]={...m,[REQUEST]:job};}catch{}}}job.packet=list;}
     releasePacket(job,data){for(const list of [job?.packet,data?.messages])for(const m of list??[])if(m&&typeof m==='object')try{delete m[REQUEST];}catch{}if(job)job.packet=null;}
     blockPacket(data,error=this.job?.failure){if(!data||typeof data!=='object')return;const guard=tagError(Error('Омут памяти остановил передачу некорректного контекста.'),errorMeta(error));if(error&&typeof error==='object')this.guardErrors.set(guard,error);const stop=()=>{throw guard;};try{Object.defineProperty(data,'toJSON',{configurable:true,value:stop});}catch{}const key=promptKey(data);if(typeof data[key]==='string')try{data[key]={toJSON:stop,toString:stop,[Symbol.toPrimitive]:stop};}catch{}else if(Array.isArray(data[key])){try{Object.defineProperty(data[key],'toJSON',{configurable:true,value:stop});}catch{}for(const message of data[key])if(message&&typeof message==='object')try{Object.defineProperty(message,'toJSON',{configurable:true,enumerable:true,value:stop});}catch{}}}
-    end(){this.releasePacket(this.job);this.jobs.pop();const memory=this.engine.peekMemory();this.host.inject(usable(memory)?memory.text:'');}
+    end(){const job=this.job;if(job?.finalized&&!job.inspected)this.recordInspection(job);this.releasePacket(job);this.jobs.pop();const memory=this.engine.peekMemory();this.host.inject(usable(memory)?memory.text:'');}
 }
 
 export async function installMemoryEcho(engine,options) {
