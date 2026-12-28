@@ -4,6 +4,7 @@ import {automaticMemory} from './placement.js';
 import {TOKENIZER_NAMES,validateCounter} from './compression.js';
 import {responseFinish} from './generation.js';
 import {connectionRequestError,createGenerationConnections,estimateConnectionTokens,withConnectionDeadline} from './generation-connection.js';
+import {bounded,sameSavedValue} from './save-recovery.js';
 
 export const LITERAL_PROMPT=Symbol.for('pensieve-literal-prompt');
 
@@ -211,13 +212,45 @@ export function createHost(context,core,chats,fetcher=globalThis.fetch,diagnosti
         },
         reviewCoverage(prompt,source,options){return host.generate(prompt,source,options);},
         save:()=>trace({stage:'save'},()=>context().saveMetadata()),
-        async saveSettings(expected) {
+        async saveSettings(expected,{staged=false}={}) {
             if(typeof core.saveSettings!=='function')throw Error('SillyTavern не поддерживает проверяемое сохранение настроек.');
-            await core.saveSettings();
-            const response=await fetcher('/api/settings/get',{method:'POST',headers:context().getRequestHeaders(),cache:'no-store',body:'{}'});
-            if(!response.ok)throw Error('Не удалось проверить сохранение настроек на сервере.');
-            const data=await response.json(),stored=JSON.parse(data.settings).extension_settings?.pensieve;
-            if(!stored||Object.keys(expected).some(key=>JSON.stringify(stored[key])!==JSON.stringify(expected[key])))throw tagError(Error('Сервер не подтвердил сохранение промптов или настроек. Повторите восстановление после подключения.'),{stage:'save',reason:'save-unconfirmed'});
+            const matches=(stored,values)=>!!stored&&Object.keys(values).every(key=>sameSavedValue(stored[key],values[key]));
+            const read=async()=>{
+                const response=await fetcher('/api/settings/get',{method:'POST',headers:context().getRequestHeaders(),cache:'no-store',body:'{}'});
+                if(!response.ok)throw Error('Не удалось проверить сохранение настроек на сервере.');
+                const data=await response.json();
+                return JSON.parse(data.settings).extension_settings?.pensieve;
+            };
+            const unconfirmed=()=>tagError(Error('Сервер не подтвердил сохранение промптов или настроек. Повторите попытку.'),{stage:'save',reason:'save-unconfirmed'});
+            if(!staged){
+                await core.saveSettings();
+                if(!matches(await read(),expected))throw unconfirmed();
+                return;
+            }
+            const {cancelDebounce}=await import('/scripts/utils.js');
+            cancelDebounce(core.saveSettingsDebounced);
+            const live=context().extensionSettings.pensieve;
+            const previous=Object.fromEntries(Object.keys(expected).map(key=>[key,live[key]]));
+            let saving;
+            // ST serializes the settings snapshot before its first await.
+            // Leave the live selection intact while the server write is pending.
+            try{Object.assign(live,expected);saving=core.saveSettings();}
+            finally{Object.assign(live,previous);}
+            try{await saving;}catch{/* A lost response can still be a committed write. */}
+            let readable=false;
+            for(let attempt=0;attempt<3;attempt++){
+                if(attempt)await new Promise(resolve=>setTimeout(resolve,200*attempt));
+                try{
+                    const stored=await bounded(read,5000);
+                    readable=true;
+                    if(matches(stored,expected))return;
+                    if(!matches(stored,previous))break;
+                }catch{/* Retry only the confirmation read. */}
+            }
+            if(!readable){
+                try{await core.saveSettings();}catch{/* Keep the confirmed settings in this session. */}
+            }
+            throw unconfirmed();
         },
         async read() {
             const c=context(),group=c.groupId!=null,character=c.characters[c.characterId];

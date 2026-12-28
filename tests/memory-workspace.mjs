@@ -19,8 +19,8 @@ try{
  await page.locator('#pensieve-menu-open').waitFor({state:'attached'});assert.equal(await page.locator('#pensieve-menu-open').count(),1);await page.locator('#pensieve-menu-open').evaluate(n=>n.click());assert.equal(await panel.locator('[data-tab="memory"]').getAttribute('aria-current'),'page');await panel.locator('[data-action="close"]').tap();
  await openWorkspace(page,'prompts');
  assert.equal(await panel.getByLabel('Промпт главы',{exact:true}).count(),1,'global prompts must be accessible without a chat');
- await panel.getByRole('button',{name:'Новый пресет',exact:true}).tap();const ask=page.locator('.pv-editor[open]').last();await ask.getByLabel('Название нового пресета').fill('Workspace QA');await ask.getByRole('button',{name:'Сохранить',exact:true}).tap();
- await panel.getByLabel('Промпт главы',{exact:true}).fill('Workspace literal {{char}}');await panel.getByRole('button',{name:'Сохранить промпт',exact:true}).tap();
+ await panel.getByRole('button',{name:'Создать пресет',exact:true}).tap();const ask=page.locator('.pv-editor[open]').last();await ask.getByLabel('Название нового пресета').fill('Workspace QA');await ask.getByRole('button',{name:'Сохранить',exact:true}).tap();
+ await page.waitForFunction(()=>document.querySelector('#pensieve-panel .pv-preset-toolbar select')?.selectedOptions[0]?.textContent==='Workspace QA');await panel.getByLabel('Промпт главы',{exact:true}).fill('Workspace literal {{char}}');await panel.getByRole('button',{name:'Сохранить и применить',exact:true}).tap();await panel.locator('.pv-notice').filter({hasText:'применён.'}).waitFor();
  await panel.locator('[data-tab="settings"]').tap();await panel.getByLabel('Внедрять активную память',{exact:true}).waitFor();assert.equal(await panel.getByRole('button',{name:'Экспорт архива JSON',exact:true}).count(),0);assert.equal(await panel.getByRole('button',{name:'Экспорт промптов JSON',exact:true}).count(),1);
  assert.equal(await page.evaluate(()=>SillyTavern.getContext().chatMetadata.pensieve??null),null,'global UI must not create a chat archive');
  await panel.locator('[data-action="close"]').tap();

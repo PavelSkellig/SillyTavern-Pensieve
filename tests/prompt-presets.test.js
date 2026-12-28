@@ -1,11 +1,54 @@
 import {validatePromptGroups} from '../src/backup.js';
 import test from 'node:test';import assert from 'node:assert/strict';
 import {defaults,clone,VOLUME_PROMPT} from '../src/core.js';
-import {normalisePromptPresets,presetList,selectPreset,createPreset,renamePreset,deletePreset,restoreBuiltin,exportPreset,importPreset,mergePromptGroups} from '../src/prompt-presets.js';
+import {normalisePromptPresets,presetList,selectPreset,createPreset,renamePreset,deletePreset,restoreBuiltin,exportPreset,importPreset,mergePromptGroups,preparePresetApplication} from '../src/prompt-presets.js';
+import {Engine} from '../src/engine.js';
 const types=['summary','arc','volume'];
 const texts={chapter:'Глава\n\n**Markdown** {{char}}\r\n🪶',part:'Часть\n{{user}}\tбез изменений',volume:'Том\n{{memory_echo}}'};
 const record=(id,name,text)=>({id,name,text,history:['Прежний\n'+text]});
 const file=(name='Основной')=>JSON.stringify({format:'pensieve-prompt-preset',version:1,name,prompts:texts});
+
+test('viewed presets keep their source texts and the confirmed selection until the complete set is saved',async()=>{
+    const settings=defaults();
+    settings.promptSetsVersion=1;
+    const imported=importPreset(settings,file('Живая память'),()=> 'live',{activate:false});
+    const draft={arc:{base:texts.part,text:'Updated part'}};
+    const next=preparePresetApplication(settings,imported.id,draft,()=> 'copy');
+    assert.equal(settings.prompts.summary.selected,'default');
+    assert.deepEqual(types.map(t=>next.prompts[t].selected),['live','live','live']);
+    assert.deepEqual(exportPreset({prompts:next.prompts,promptSetsVersion:1},imported.id).prompts,{...texts,part:draft.arc.text});
+
+    let complete,fail=true;
+    const engine=new Engine({
+        context:()=>({extensionSettings:{pensieve:settings}}),
+        saveSettings:(_values,options)=>{
+            assert.equal(options.staged,true);
+            return fail?Promise.reject(Error('Offline')):new Promise(resolve=>{complete=resolve;});
+        },
+    });
+    const original=engine.prompt('arc').text;
+    await assert.rejects(engine.savePromptPresets(next.prompts),/Offline/);
+    assert.equal(engine.prompt('arc').text,original);
+    fail=false;
+    const pending=engine.savePromptPresets(next.prompts);
+    await assert.rejects(engine.savePromptPresets(next.prompts),/текущей операции/);
+    assert.equal(engine.prompt('arc').text,original);
+    complete();
+    await pending;
+    assert.deepEqual(types.map(type=>engine.prompt(type).text),[texts.chapter,draft.arc.text,texts.volume]);
+});
+
+test('editing the builtin creates a copy and an invalid member prevents applying the whole preset',()=>{
+    const settings=defaults(),base=exportPreset(settings,'default').prompts,original=clone(settings.prompts);
+    const valid={arc:{base:base.part,text:'User part'}};
+    assert.throws(()=>preparePresetApplication(settings,'default',{...valid,volume:{base:base.volume,text:' \n\t'}},()=> 'custom'));
+    assert.throws(()=>preparePresetApplication(settings,'default',{arc:{base:'old',text:'User part'}},()=> 'custom'));
+    assert.deepEqual(settings.prompts,original);
+    const next=preparePresetApplication(settings,'default',valid,()=> 'custom');
+    assert.equal(next.preset.id,'custom');
+    assert.deepEqual(types.map(type=>next.prompts[type].presets[0]),types.map(type=>original[type].presets[0]));
+    assert.equal(next.prompts.arc.presets.find(p=>p.id==='custom').text,'User part');
+});
 
 test('one imported preset selects all three exact texts, resolves name collision and retains builtin',()=>{const s=defaults(),before=clone(s.prompts),p=importPreset(s,file(),()=> 'imported');assert.equal(p.id,'imported');assert.notEqual(p.name,'Основной');for(const [type,key]of [['summary','chapter'],['arc','part'],['volume','volume']]){assert.equal(s.prompts[type].selected,'imported');assert.equal(s.prompts[type].presets.find(p=>p.id==='imported').text,texts[key]);assert.deepEqual(s.prompts[type].presets.find(p=>p.id==='default'),before[type].presets[0]);}selectPreset(s,'default');assert.ok(types.every(t=>s.prompts[t].selected==='default'));});
 test('preset export/import preserves every character in three prompts without touching other settings',()=>{const s=defaults();importPreset(s,file('Мой пресет'),()=> 'custom');const exported=exportPreset(s),target=defaults(),before=JSON.stringify({inject:target.inject,template:target.template});assert.deepEqual(exported,{format:'pensieve-prompt-preset',version:1,name:'Мой пресет',prompts:texts});importPreset(target,JSON.stringify(exported),()=> 'new');assert.deepEqual(exportPreset(target),exported);assert.equal(JSON.stringify({inject:target.inject,template:target.template}),before);});

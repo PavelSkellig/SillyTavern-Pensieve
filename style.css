@@ -1076,6 +1076,19 @@
 #pensieve-panel .pv-delivery-mode {padding:3px 10px;border:1px solid var(--pv-line);border-radius:20px;background:var(--pv-panel);font-size:12px}
 #pensieve-panel textarea, #pensieve-panel .pv-prompt-editor {max-width:100%;min-width:0;overflow-x:auto;word-break:normal}
 #pensieve-panel .pv-preset-actions button, #pensieve-panel .pv-prompt-tabs button {word-break:normal;overflow-wrap:normal;white-space:normal}
+#pensieve-panel .pv-preset-picker{position:relative;display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;min-height:44px;min-width:0;box-sizing:border-box;padding:8px 10px;border:1px solid var(--pv-line);border-radius:7px;background:var(--pv-bg)}
+#pensieve-panel .pv-preset-picker:focus-within{outline:2px solid var(--pv-bronze);outline-offset:2px}
+#pensieve-panel .pv-preset-picker select{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer}
+#pensieve-panel .pv-preset-name{min-width:0;overflow-wrap:anywhere}
+#pensieve-panel .pv-preset-picker i{flex:none;color:var(--pv-bronze)}
+#pensieve-panel .pv-preset-toolbar>.pv-preset-apply{display:flex;justify-content:center;align-items:center;gap:8px;width:100%;min-width:0;min-height:44px;box-sizing:border-box;font-weight:650;white-space:normal}
+#pensieve-panel .pv-preset-apply i{flex:none;color:var(--pv-bronze)}
+#pensieve-panel .pv-preset-apply:disabled{border-color:var(--pv-line);color:var(--pv-muted);opacity:1;cursor:default}
+#pensieve-panel .pv-preset-apply:disabled i{color:var(--pv-muted)}
+#pensieve-panel .pv-preset-active{display:flex;align-items:baseline;gap:7px;min-width:0;margin:0;color:var(--pv-muted);overflow-wrap:anywhere}
+#pensieve-panel .pv-preset-dot{flex:0 0 8px;width:8px;height:8px;border-radius:50%;background:var(--pv-green)}
+#pensieve-panel .pv-preset-active>span:last-child{min-width:0}
+#pensieve-panel:has(.pv-content[data-view="prompts"])>.pv-notice{max-height:5.6em;overflow:auto}
 #pensieve-panel .pv-diag-actions button, #pensieve-panel .pv-diag-entry button, #pensieve-panel .pv-diag-manual {
     background:var(--pv-panel);border-color:var(--pv-line);color:var(--pv-text)
 }

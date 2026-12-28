@@ -70,6 +70,16 @@ export class Engine {
         if(!preset?.text.trim())throw tagError(Error(`Сначала сохраните свой промпт ${LEVELS[type].genitive} в разделе «Промпты».`),{code:'DATA-006',stage:'validation',reason:'missing-prompt'});
         return preset;
     }
+    async savePromptPresets(prompts){
+        if(this.promptWrite||this.busy)throw Error('Дождитесь завершения текущей операции и повторите сохранение.');
+        const settings=this.settings(),before=settings.prompts,next=validatePromptGroups(prompts);
+        this.promptWrite=true;
+        try{
+            await this.host.saveSettings({prompts:next},{staged:true});
+            if(this.settings()!==settings||settings.prompts!==before)throw Error('Настройки промптов изменились. Откройте редактор повторно.');
+            settings.prompts=next;
+        }finally{this.promptWrite=false;}
+    }
     checkRange(s,range) {
         this.assert(s);
         for(const source of range)if(!s.chat.includes(source.ref)||!matchesSourceFingerprint(source.ref,source.hash))throw Error('Исходные сообщения изменились после выбора или генерации. Создайте предварительный просмотр заново.');
@@ -1035,6 +1045,7 @@ export class Engine {
         return clone(disk);
     }
     async restoreBackup(backup,options={},session=null) {
+        if(this.promptWrite)throw Error('Дождитесь сохранения пресета перед восстановлением копии.');
         return this.run(async()=>{
             const s=session??this.session();this.assert(s);
             const file=backup?.legacy?parseBackup(JSON.stringify({format:'pensieve',version:1,archive:backup.archive})):parseBackup(JSON.stringify(backup));

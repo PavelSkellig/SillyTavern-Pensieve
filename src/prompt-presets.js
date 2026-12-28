@@ -35,11 +35,12 @@ export function normalisePromptPresets(settings){
 }
 export function presetList(settings){normalisePromptPresets(settings);return settings.prompts.summary.presets.map(({id,name})=>({id,name}));}
 export function selectPreset(settings,id){normalisePromptPresets(settings);if(!recordAt(settings.prompts,'summary',id))throw Error('Пресет не найден.');for(const t of TYPES)settings.prompts[t].selected=id;}
-export function createPreset(settings,name,uuid){
+export function createPreset(settings,name,uuid,{activate=true,source}={}){
     normalisePromptPresets(settings);name=uniqueName(new Set(presetList(settings).map(p=>p.name)),nameOf(name));
-    const id=uniqueId(new Set(presetList(settings).map(p=>p.id)),uuid()),chosen=settings.prompts.summary.selected;
+    const id=uniqueId(new Set(presetList(settings).map(p=>p.id)),uuid()),chosen=source??settings.prompts.summary.selected;
+    if(!recordAt(settings.prompts,'summary',chosen))throw Error('Пресет не найден.');
     for(const t of TYPES)settings.prompts[t].presets.push({id,name,text:recordAt(settings.prompts,t,chosen).text,history:[]});
-    selectPreset(settings,id);return {id,name};
+    if(activate)selectPreset(settings,id);return {id,name};
 }
 export function renamePreset(settings,id,name){
     normalisePromptPresets(settings);if(id==='default')throw Error('Встроенный «Основной» нельзя переименовать.');
@@ -54,20 +55,55 @@ export function deletePreset(settings,id){
 export function restoreBuiltin(settings){
     normalisePromptPresets(settings);const base=builtin();for(const t of TYPES){const p=recordAt(settings.prompts,t,'default'),text=base[t].presets[0].text;if(p.text!==text){p.history.push(p.text);p.text=text;}}selectPreset(settings,'default');
 }
-export function exportPreset(settings,id){
+export function exportPreset(settings,id,drafts={}){
     normalisePromptPresets(settings);id??=settings.prompts.summary.selected;const p=recordAt(settings.prompts,'summary',id);if(!p)throw Error('Пресет не найден.');
-    return {format:'pensieve-prompt-preset',version:1,name:p.name,prompts:Object.fromEntries(TYPES.map(t=>[KEYS[t],recordAt(settings.prompts,t,id).text]))};
+    return {format:'pensieve-prompt-preset',version:1,name:p.name,prompts:Object.fromEntries(TYPES.map(t=>[KEYS[t],drafts[t]?.text??recordAt(settings.prompts,t,id).text]))};
 }
-export function importPreset(settings,text,uuid){
+export function importPreset(settings,text,uuid,{activate=true}={}){
     if(typeof text!=='string'||new TextEncoder().encode(text).length>MAX_ARCHIVE_BYTES*4)throw fail();
     let data;try{data=JSON.parse(text);}catch{throw fail();}
     if(data?.format!=='pensieve-prompt-preset'||data.version!==1||!data.prompts||Array.isArray(data.prompts))throw fail();
     const name=nameOf(data.name),values={};for(const t of TYPES){const value=data.prompts[KEYS[t]];if(typeof value!=='string'||value.length>MAX_ARCHIVE_BYTES)throw fail();values[t]=value;}
-    const next=clone(settings),p=createPreset(next,name,uuid);for(const t of TYPES)recordAt(next.prompts,t,p.id).text=values[t];
+    const next={prompts:clone(settings.prompts),promptSetsVersion:settings.promptSetsVersion},p=createPreset(next,name,uuid,{activate});for(const t of TYPES)recordAt(next.prompts,t,p.id).text=values[t];
     settings.prompts=next.prompts;settings.promptSetsVersion=1;return p;
 }
+
+export function preparePresetApplication(settings,id,drafts,uuid){
+    const next={prompts:clone(settings.prompts),promptSetsVersion:settings.promptSetsVersion};
+    normalisePromptPresets(next);
+    const saved=Object.fromEntries(TYPES.map(type=>[type,recordAt(next.prompts,type,id)]));
+    if(!saved.summary)throw Error('Пресет не найден.');
+    const values={};
+    for(const type of TYPES){
+        const draft=drafts[type];
+        if(draft&&draft.base!==saved[type].text)throw Error('Сохранённый промпт изменился. Сверьте его с черновиком перед повтором.');
+        const text=draft?.text??saved[type].text;
+        if(typeof text!=='string'||!text.trim()||text.length>MAX_ARCHIVE_BYTES)throw Error('Проверьте тексты главы, части и тома. Каждый промпт должен быть непустым и помещаться в лимит.');
+        values[type]=text;
+    }
+    const changed=TYPES.some(type=>values[type]!==saved[type].text);
+    const factory=builtin();
+    if(id==='default'&&changed&&TYPES.every(type=>values[type]===recordAt(factory,type,'default').text)){
+        restoreBuiltin(next);
+    }else{
+        if(id==='default'&&changed)id=createPreset(next,'Основной · копия',uuid,{activate:false,source:id}).id;
+        for(const type of TYPES){
+            const record=recordAt(next.prompts,type,id);
+            if(record.text===values[type])continue;
+            record.history.push(record.text);
+            record.text=values[type];
+        }
+        selectPreset(next,id);
+    }
+    return {prompts:next.prompts,preset:{id,name:recordAt(next.prompts,'summary',id).name}};
+}
+
+export function builtinPromptTexts(){
+    const groups=builtin();
+    return Object.fromEntries(TYPES.map(type=>[type,recordAt(groups,type,'default').text]));
+}
 /** Merge complete bundles for full backups; deterministic collision IDs make repeats idempotent. */
-export function mergePromptGroups(current,incoming){
+export function mergePromptGroups(current,incoming,{activate=true}={}){
     const target={prompts:clone(current)},source={prompts:clone(incoming)};normalisePromptPresets(target);normalisePromptPresets(source);
     const groups=target.prompts,map=new Map(),ids=new Set(presetList(target).map(p=>p.id)),names=new Set(presetList(target).map(p=>p.name));
     for(const p of presetList(source)){
@@ -81,5 +117,5 @@ export function mergePromptGroups(current,incoming){
         if(duplicate){map.set(p.id,id);continue;}
         const name=uniqueName(names,p.name);ids.add(id);names.add(name);for(const t of TYPES)groups[t].presets.push({...clone(values[t]),id,name});map.set(p.id,id);
     }
-    selectPreset(target,map.get(source.prompts.summary.selected));return target.prompts;
+    if(activate)selectPreset(target,map.get(source.prompts.summary.selected));return target.prompts;
 }

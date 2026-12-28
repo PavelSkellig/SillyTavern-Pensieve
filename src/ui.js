@@ -1,7 +1,7 @@
 import {guardAction,setErrorSink} from './diagnostics-view.js';
 import {describeError,tagError,trace,errorMeta} from './diagnostics.js';
 import {VERSION as UI_VERSION} from './version.js';
-import {presetList,selectPreset,createPreset,renamePreset,deletePreset,restoreBuiltin,exportPreset,importPreset,mergePromptGroups} from './prompt-presets.js';
+import {presetList,createPreset,renamePreset,deletePreset,exportPreset,importPreset,mergePromptGroups,preparePresetApplication,builtinPromptTexts} from './prompt-presets.js';
 import {KEY,defaults,clone,bytes,WARN_ARCHIVE_BYTES,exportArchive,chronological,captureRange,findOverlaps,inspectSources,fingerprint,matchesSourceFingerprint,hasDetachedSources,currentTranslation,memoryVersion,selectedMemoryText} from './core.js';
 import {memoryViewState,filterArchive,entryDisplayTitle} from './view-state.js';
 import {LEVELS,childrenIds,hierarchyIndex,entryNumber,relationLabel} from './hierarchy.js';
@@ -324,7 +324,10 @@ export class UI {
     }
     minimize() {if(!this.panel.open)return;this.windowState='minimized';this.panel.close();this.syncOperationDock();}
     restore() {this.open();}
-    close() {this.windowState='closed';this.restoreDock.hidden=true;this.panel.close();}
+    async close() {
+        if(this.tab==='prompts'&&!await this.leavePromptDraft())return;
+        this.windowState='closed';this.restoreDock.hidden=true;this.panel.close();
+    }
     syncOperationDock(){
         if(!this.restoreDock)return;let op=this.operationSnapshot;
         try{if(op?.scope&&op.scope!==this.e.recovery.key(this.e.key()))op=null;}catch{op=null;}
@@ -345,12 +348,6 @@ export class UI {
     }
     rememberView() {
         if(this.content.dataset.ready!=='true')return;
-        const editor=this.promptEditor;
-        if(editor&&this.content.contains(editor.node)){
-            this.promptDrafts??=new Map();
-            if(editor.node.value===(editor.displayBase??editorDisplay(editor.base)))this.promptDrafts.delete(editor.key);
-            else this.promptDrafts.set(editor.key,{base:editor.base,text:editor.node.value});
-        }
         this.workspaceViews??=new Map();
         this.workspaceViews.set(JSON.stringify([this.renderSession?.key??null,this.content.dataset.view]),{
             scroll:this.content.scrollTop,overlap:this.content.querySelector('[aria-label="Повторная обработка"]')?.value,
@@ -373,7 +370,12 @@ export class UI {
         const maintenance=this.content.querySelector('.pv-maintenance');if(maintenance)maintenance.open=!!saved.maintenance;
         this.content.scrollTop=saved.scroll;
     }
-    go(tab,force=false) {if(!force&&this.canReuseView(tab))return;this.tab=tab;this.showNotice('');this.render().catch(error=>this.issue(error,{code:'UI-001',stage:'ui',severity:'warning'}));}
+    async go(tab,force=false) {
+        if(this.tab==='prompts'&&tab!=='prompts'&&!await this.leavePromptDraft())return;
+        if(!force&&this.canReuseView(tab))return;
+        this.tab=tab;this.showNotice('');
+        return this.render().catch(error=>this.issue(error,{code:'UI-001',stage:'ui',severity:'warning'}));
+    }
     memorySnapshot(){return trace({code:'MEM-005',stage:'tokens'},()=>bounded(()=>this.e.refreshMemory(),this.e.policy().tokensTimeout));}
     postSaveRefresh(){this.refresh(true,this.e.peekMemory?.()).catch(error=>this.issue(error,{code:'UI-001',stage:'ui',severity:'warning'}));}
     applyTheme(){
@@ -414,7 +416,11 @@ export class UI {
             this.restoreView();return;
         }
         this.renderSession=session;
-        if(this.tab==='settings'){
+        if(this.tab==='settings'||this.tab==='prompts'){
+            this.panel.querySelector('.pv-chat-name').textContent=`Чат: ${this.e.host.context().chatId}`;
+            if(this.tab==='prompts'){
+                this.content.replaceChildren();this.promptsView();this.restoreView();return;
+            }
             this.content.replaceChildren();let archive=null;try{archive=this.e.archive(session);}catch(error){this.issue(error,{code:'MEM-002',stage:'active'});}
             try{this.settingsView(archive);}catch(error){this.issue(error,{code:'UI-001',stage:'ui',severity:'warning'});if(!this.content.querySelector('.pv-diagnostics'))this.diagnosticsView?.settings(this.content);}
             this.restoreView();return;
@@ -429,8 +435,6 @@ export class UI {
         if(this.tab==='home')this.home(archive,session);
         if(this.tab==='archive')this.archiveView(archive);
         if(this.tab==='memory')await this.memoryView(archive,stamp);
-        if(this.tab==='prompts')this.promptsView();
-        if(this.tab==='settings')this.settingsView(archive);
         this.restoreView();
     }
     async macroNote(node,pill,position){
@@ -898,53 +902,173 @@ export class UI {
         dialog.showModal();
         update();
     }
-    async confirmPromptDrafts(types,action){
-        this.rememberView();
-        const settings=this.e.settings(),id=settings.prompts.summary.selected;
-        const changed=types.flatMap(type=>{
-            const key=JSON.stringify([type,id]),draft=this.promptDrafts?.get(key),preset=settings.prompts[type].presets.find(item=>item.id===id);
-            return draft&&preset&&editorDisplay(preset.text)!==draft.text?[{type,key,draft,preset}]:[];
-        });
-        if(!changed.length)return true;
-        const choice=await new Promise(resolve=>{
-            const {dialog,body}=this.makeDialog('Есть несохранённые изменения');
-            let result='cancel';
-            const choose=value=>{result=value;dialog.close();};
-            body.append(el('p',{},`Перед ${action} выберите, какую версию использовать. Изменены промпты: ${changed.map(item=>LEVELS[item.type].genitive).join(', ')}.`),
-                row(button('Сохранить и продолжить',()=>choose('save'),true),button('Использовать сохранённую версию',()=>choose('saved')),button('Отмена',()=>choose('cancel'))));
-            dialog.onclose=()=>{dialog.remove();resolve(result);};dialog.showModal();
-        });
-        if(choice==='cancel')return false;
-        if(choice==='saved')return true;
-        if(settings.prompts.summary.selected!==id||changed.some(({type,preset,draft})=>settings.prompts[type].presets.find(item=>item.id===id)!==preset||preset.text!==draft.base)){
-            this.e.host.notify('warning','Сохранённый промпт изменился. Откройте редактор и сравните версии.');return false;
+    promptChanges(id=this.previewPresetId){
+        return Object.fromEntries(Object.keys(LEVELS).flatMap(type=>{
+            const draft=this.promptDrafts?.get(JSON.stringify([type,id]));
+            return draft?[[type,draft]]:[];
+        }));
+    }
+    setPromptDraft(id,type,base,text){
+        this.promptDrafts??=new Map();
+        const key=JSON.stringify([type,id]);
+        if(editorDisplay(base)===editorDisplay(text))this.promptDrafts.delete(key);
+        else this.promptDrafts.set(key,{base:this.promptDrafts.get(key)?.base??base,text});
+    }
+    clearPromptDrafts(id){
+        for(const type of Object.keys(LEVELS))this.promptDrafts?.delete(JSON.stringify([type,id]));
+    }
+    async leavePromptDraft(){
+        if(this.promptSaving||this.promptDecision)return false;
+        const id=this.previewPresetId;
+        if(!Object.keys(this.promptChanges(id)).length)return true;
+        this.promptDecision=true;
+        try{
+            const choice=await new Promise(resolve=>{
+                const {dialog,body}=this.makeDialog('Есть несохранённые изменения');
+                let result='stay';
+                const choose=value=>{result=value;dialog.close();};
+                body.append(el('p',{},'Что сделать с правками этого комплекта?'),
+                    row(button('Сохранить и применить',()=>choose('apply'),true),button('Отменить изменения',()=>choose('discard')),button('Остаться',()=>choose('stay'))));
+                dialog.onclose=()=>{dialog.remove();resolve(result);};dialog.showModal();
+            });
+            if(choice==='apply')return await this.applyViewedPreset(id);
+            if(choice==='discard'){
+                this.clearPromptDrafts(id);
+                this.promptEditor?.reset();
+                return true;
+            }
+            return false;
+        }finally{this.promptDecision=false;}
+    }
+    async writePromptPresets(prompts){
+        if(this.promptSaving)return false;
+        this.promptSaving=true;
+        const controls=[...this.content.querySelectorAll('button:enabled,select:enabled,textarea:enabled')];
+        controls.forEach(control=>control.disabled=true);
+        this.content.setAttribute('aria-busy','true');
+        this.promptEditor?.update();
+        try{
+            await this.e.savePromptPresets(prompts);
+            return true;
+        }catch(error){
+            this.issue(error,{code:'DATA-010',stage:'save',operation:'prompt-save',notify:false});
+            this.showNotice('Не удалось подтвердить сохранение пресетов. Повторите попытку.');
+            return false;
+        }finally{
+            this.promptSaving=false;
+            controls.forEach(control=>control.disabled=false);
+            this.content.removeAttribute('aria-busy');
+            this.promptEditor?.update();
         }
-        for(const {key,draft,preset} of changed){
-            preset.history.push(preset.text);preset.text=draft.text;this.promptDrafts.delete(key);
-            if(this.promptEditor?.key===key){this.promptEditor.base=preset.text;this.promptEditor.displayBase=editorDisplay(preset.text);this.promptEditor.indicator.hidden=true;}
-        }
-        this.saveSettings();return true;
+    }
+    async applyViewedPreset(id){
+        if(this.promptSaving)return false;
+        const settings=this.e.settings(),drafts=this.promptChanges(id);
+        if(id===settings.prompts.summary.selected&&!Object.keys(drafts).length)return true;
+        let candidate;
+        try{candidate=preparePresetApplication(settings,id,drafts,()=>this.e.host.uuid());}
+        catch(error){this.showNotice(error.message);return false;}
+        if(!await this.writePromptPresets(candidate.prompts))return false;
+        this.clearPromptDrafts(id);
+        this.previewPresetId=candidate.preset.id;
+        await this.render();
+        this.showNotice(`Пресет «${candidate.preset.name}» применён.`);
+        return true;
+    }
+    async updatePresetLibrary(edit,success){
+        const settings=this.e.settings(),candidate={prompts:clone(settings.prompts),promptSetsVersion:settings.promptSetsVersion};
+        let preset;
+        try{preset=edit(candidate);}
+        catch(error){this.showNotice(error.message);return;}
+        if(!await this.writePromptPresets(candidate.prompts))return;
+        if(preset)this.previewPresetId=preset.id;
+        await this.render();
+        if(success)this.showNotice(success);
     }
     promptsView() {
-        const settings=this.e.settings(),type=this.promptTab,id=settings.prompts.summary.selected,group=settings.prompts[type],preset=group.presets.find(p=>p.id===id);
-        const select=el('select',{'aria-label':'Пресет промпта'});presetList(settings).forEach(p=>select.append(el('option',{value:p.id},p.name)));select.value=id;
-        const key=JSON.stringify([type,id]),draft=this.promptDrafts?.get(key);
-        const text=el('textarea',{'aria-label':`Промпт ${LEVELS[type].genitive}`,spellcheck:'false'},draft?.text??preset.text);
+        const settings=this.e.settings(),type=this.promptTab,activeId=settings.prompts.summary.selected,presets=presetList(settings);
+        const active=presets.find(p=>p.id===activeId);
+        const viewed=presets.find(p=>p.id===this.previewPresetId)??active,id=viewed.id;
+        this.previewPresetId=id;
+        const preset=settings.prompts[type].presets.find(p=>p.id===id),draft=this.promptChanges(id)[type];
+        const select=el('select',{'aria-label':'Пресет промпта'});
+        presets.forEach(p=>select.append(el('option',{value:p.id},p.name)));select.value=id;
+        select.onchange=async()=>{
+            const next=select.value;select.value=id;
+            if(next===id||!await this.leavePromptDraft())return;
+            this.previewPresetId=next;this.showNotice('');await this.render();
+        };
+        const text=el('textarea',{'aria-label':`Промпт ${LEVELS[type].genitive}`,spellcheck:'false',class:'pv-prompt-text'},draft?.text??preset.text);
         const indicator=el('small',{class:'pv-draft-indicator',role:'status'},'Есть несохранённые изменения');
-        const editor=this.promptEditor={node:text,key,base:preset.text,displayBase:editorDisplay(preset.text),indicator};
-        const updateDraft=()=>{indicator.hidden=text.value===editor.displayBase;};text.addEventListener('input',updateDraft);updateDraft();
-        select.onchange=()=>{this.rememberView();selectPreset(settings,select.value);this.saveSettings();this.render();};
-        const controls=row(iconButton('Создать пресет',()=>this.act(async()=>{const name=await this.askText('Название нового пресета','');if(name){createPreset(settings,name,()=>this.e.host.uuid());this.saveSettings();}}),'fa-plus'),iconButton('Импорт пресета',async()=>{try{const f=await readFile('.json,application/json');if(f)await this.act(()=>{importPreset(settings,f.text,()=>this.e.host.uuid());this.saveSettings();this.showNotice('Импортирован набор из трёх промптов.');},{code:'DATA-007',stage:'import',operation:'prompt-import'});}catch(error){this.issue(error,{code:'DATA-007',stage:'import',operation:'prompt-import'});}},'fa-file-import'),iconButton('Экспорт пресета',async()=>{if(await this.confirmPromptDrafts(Object.keys(LEVELS),'экспортом'))return fileTrace('prompt-export',()=>download('pensieve-prompt-preset.json',JSON.stringify(exportPreset(settings),null,2)));},'fa-file-export'));controls.classList.add('pv-preset-actions');
-        const toolbar=el('div',{class:'pv-preset-toolbar'});toolbar.append(field('Пресет',select),controls);this.content.append(toolbar);
-        const segments=row(...Object.entries(LEVELS).map(([t,level])=>button(`Промпт ${level.genitive}`,()=>{this.promptTab=t;this.render();},this.promptTab===t)));segments.classList.add('pv-level-tabs');this.content.append(segments);
-        text.classList.add('pv-prompt-text');
-        const editorHead=el('div',{class:'pv-prompt-heading'});editorHead.append(el('span',{},'Ваш промпт'),iconButton('Развернуть редактор',()=>this.expandPrompt(text),'fa-expand'));
-        this.content.append(editorHead,indicator,field(`Ваш промпт ${LEVELS[type].genitive}`,text),el('p',{class:'pv-muted'},'Один пресет содержит промпты главы, части и тома. Текст используется буквально, включая Markdown и {{макросы}}. Сохраните изменения перед генерацией или экспортом.'));
-        this.content.append(row(button('Сохранить промпт',()=>{if(text.value!==editor.displayBase){preset.history.push(preset.text);preset.text=text.value;}editor.base=preset.text;editor.displayBase=editorDisplay(preset.text);this.promptDrafts?.delete(key);updateDraft();this.saveSettings();this.showNotice('Промпт сохранён в выбранном пресете.');},true),button('Предыдущая версия',()=>this.act(async()=>{if(!preset.history.length)throw Error('Предыдущих версий пока нет.');if(await this.confirm('Восстановление промпта','Восстановить предыдущую сохранённую версию?')){const previous=preset.history.pop();preset.history.push(preset.text);preset.text=previous;text.value=previous;editor.base=previous;editor.displayBase=editorDisplay(previous);this.promptDrafts?.delete(key);updateDraft();this.saveSettings();}}))));
+        const apply=iconButton('Сохранить и применить',()=>this.applyViewedPreset(id),'fa-floppy-disk',true);
+        apply.classList.add('pv-preset-apply');
+        const update=()=>{
+            const changed=Object.keys(this.promptChanges(id)).length>0;
+            indicator.hidden=!changed;
+            apply.disabled=!!this.promptSaving||!changed&&id===activeId;
+            apply.querySelector('span').textContent=this.promptSaving?'Сохранение…':'Сохранить и применить';
+        };
+        const changeText=value=>{text.value=value;this.setPromptDraft(id,type,preset.text,value);update();};
+        text.addEventListener('input',()=>{this.setPromptDraft(id,type,preset.text,text.value);update();});
+        this.promptEditor={update,reset:()=>{text.value=preset.text;update();}};
+        update();
+        const activeStatus=el('p',{class:'pv-preset-active',role:'status'});
+        activeStatus.append(el('span',{class:'pv-preset-dot','aria-hidden':'true'}),el('span',{},'Активный пресет — '+active.name));
+        const controls=row(
+            iconButton('Создать пресет',async()=>{
+                const name=await this.askText('Название нового пресета','');
+                if(!name||!await this.leavePromptDraft())return;
+                await this.updatePresetLibrary(s=>createPreset(s,name,()=>this.e.host.uuid(),{activate:false,source:this.previewPresetId}));
+            },'fa-plus'),
+            iconButton('Импорт пресета',async()=>{
+                try{
+                    const file=await readFile('.json,application/json');
+                    if(!file||!await this.leavePromptDraft())return;
+                    await this.updatePresetLibrary(s=>importPreset(s,file.text,()=>this.e.host.uuid(),{activate:false}),'Импортирован набор из трёх промптов.');
+                }catch(error){this.issue(error,{code:'DATA-007',stage:'import',operation:'prompt-import'});}
+            },'fa-file-import'),
+            iconButton('Экспорт пресета',()=>fileTrace('prompt-export',()=>download('pensieve-prompt-preset.json',JSON.stringify(exportPreset(settings,id,this.promptChanges(id)),null,2))),'fa-file-export'));
+        controls.classList.add('pv-preset-actions');
+        const toolbar=el('div',{class:'pv-preset-toolbar'});
+        const picker=el('span',{class:'pv-preset-picker'});
+        picker.append(el('span',{class:'pv-preset-name','aria-hidden':'true'},viewed.name),
+            el('i',{class:'fa-solid fa-chevron-down','aria-hidden':'true'}),select);
+        toolbar.append(field('Пресет',picker),apply,activeStatus,controls);this.content.append(toolbar);
+        const segments=row(...Object.entries(LEVELS).map(([t,level])=>button(`Промпт ${level.genitive}`,()=>{this.promptTab=t;return this.render();},this.promptTab===t)));
+        segments.classList.add('pv-level-tabs','pv-prompt-tabs');this.content.append(segments);
+        const editorHead=el('div',{class:'pv-prompt-heading'});
+        editorHead.append(el('span',{},'Ваш промпт'),iconButton('Развернуть редактор',()=>this.expandPrompt(text),'fa-expand'));
+        this.content.append(editorHead,indicator,field(`Ваш промпт ${LEVELS[type].genitive}`,text),
+            el('p',{class:'pv-muted'},'Один пресет содержит промпты главы, части и тома. Markdown и {{макросы}} сохраняются буквально.'));
+        const previous=button('Предыдущая версия',async()=>{
+            if(!preset.history.length)return;
+            if(await this.confirm('Восстановление промпта','Загрузить предыдущую версию в редактор?'))changeText(preset.history.at(-1));
+        });
+        previous.disabled=!preset.history.length;
+        this.content.append(row(previous));
         const more=el('details',{class:'pv-preset-more'});more.append(el('summary',{},'Действия с пресетом'));
-        const rename=button('Переименовать',()=>this.act(async()=>{const name=await this.askText('Название пресета',preset.name);if(name){renamePreset(settings,id,name);this.saveSettings();}})),remove=button('Удалить пресет',()=>this.act(async()=>{if(await this.confirm('Удаление пресета','Удалить весь набор из трёх промптов?')){deletePreset(settings,id);text.value=editor.displayBase;for(const t of Object.keys(LEVELS))this.promptDrafts?.delete(JSON.stringify([t,id]));this.saveSettings();}}));rename.disabled=remove.disabled=id==='default';
-        more.append(row(rename,remove,button('Восстановить «Основной»',()=>this.act(async()=>{if(await this.confirm('Встроенный пресет','Восстановить три исходных промпта «Основного»? Сохранённые изменения останутся в истории версий; другие пресеты сохранятся.')){restoreBuiltin(settings);for(const t of Object.keys(LEVELS))this.promptDrafts?.delete(JSON.stringify([t,'default']));if(id==='default'){text.value=settings.prompts[type].presets.find(p=>p.id==='default').text;editor.base=settings.prompts[type].presets.find(p=>p.id==='default').text;editor.displayBase=editorDisplay(editor.base);}this.saveSettings();}}))));
-        more.append(el('p',{class:'pv-muted'},'«Основной» нельзя удалить или переименовать. Для отдельного варианта создайте свой пресет.'),row(button('Импорт из .txt',async()=>{try{const f=await readFile('.txt,.md,text/plain');if(f){text.value=f.text;updateDraft();this.showNotice('Текст загружен в текущий редактор. Нажмите «Сохранить промпт».');}}catch(error){this.issue(error,{code:'DATA-007',stage:'import',operation:'prompt-import'});}}),button('Экспорт .txt',async()=>{if(await this.confirmPromptDrafts([type],'экспортом'))return fileTrace('prompt-export',()=>download(`pensieve-prompt-${type}.txt`,preset.text,'text/plain'));})));this.content.append(more);
+        const rename=button('Переименовать',async()=>{
+            const name=await this.askText('Название пресета',preset.name);
+            if(name)await this.updatePresetLibrary(s=>{renamePreset(s,id,name);return {id};});
+        });
+        const remove=button('Удалить пресет',async()=>{
+            if(!await this.leavePromptDraft()||!await this.confirm('Удаление пресета','Удалить весь набор из трёх промптов?'))return;
+            if(this.e.settings().prompts.summary.selected===id)return;
+            await this.updatePresetLibrary(s=>{deletePreset(s,id);return {id:s.prompts.summary.selected};});
+        });
+        rename.disabled=id==='default';remove.disabled=id==='default'||id===activeId;
+        more.append(row(rename,remove,button('Восстановить «Основной»',async()=>{
+            if(!await this.leavePromptDraft())return;
+            const originals=builtinPromptTexts(),groups=this.e.settings().prompts;
+            this.previewPresetId='default';
+            for(const t of Object.keys(LEVELS))this.setPromptDraft('default',t,groups[t].presets.find(p=>p.id==='default').text,originals[t]);
+            await this.render();
+        })));
+        more.append(el('p',{class:'pv-muted'},'Правки «Основного» сохраняются в пользовательской копии. Для удаления активного пресета сначала примените другой.'),row(button('Импорт из .txt',async()=>{
+            try{const f=await readFile('.txt,.md,text/plain');if(f)changeText(f.text);}
+            catch(error){this.issue(error,{code:'DATA-007',stage:'import',operation:'prompt-import'});}
+        }),button('Экспорт .txt',()=>fileTrace('prompt-export',()=>download(`pensieve-prompt-${type}.txt`,this.promptChanges(id)[type]?.text??preset.text,'text/plain')))));
+        this.content.append(more);
     }
 
     expandPrompt(text) {
@@ -1160,11 +1284,11 @@ export class UI {
         if(archive){const complete=el('section',{class:'pv-complete-backup'});complete.append(el('h4',{},'Резервная копия памяти'),el('p',{class:'pv-muted'},'Один JSON: все главы, части, тома, их связи, промпты и настройки. Копия восстанавливает память, а не удалённую переписку.'),row(iconButton('Экспортировать всё',()=>this.act(()=>this.exportFullBackup()),'fa-download',true),iconButton('Восстановить из копии',()=>this.readFullBackup(),'fa-upload')));archiveGroup.append(complete,el('p',{class:'pv-muted'},`Архив текущего чата: ${(bytes(archive)/1024).toFixed(1)} KiB. Резервная копия содержит личные тексты — храните её у себя.`));
         archiveGroup.append(row(button('Экспорт архива JSON',()=>fileTrace('backup-export',()=>download('pensieve-archive.json',JSON.stringify(exportArchive(this.e.archive()),null,2)))),button('Импорт архива JSON',()=>this.readFullBackup())));
         }else archiveGroup.append(el('p',{class:'pv-muted'},'Откройте сохранённый чат для экспорта, импорта и восстановления его архива. Общие настройки и промпты доступны без чата.'));
-        archiveGroup.append(row(button('Экспорт промптов JSON',async()=>{if(await this.confirmPromptDrafts(Object.keys(LEVELS),'экспортом'))return fileTrace('prompt-export',()=>download('pensieve-prompts.json',JSON.stringify({format:'pensieve-prompts',version:1,prompts:settings.prompts},null,2)));}),button('Импорт промптов JSON',()=>this.act(async()=>{
+        archiveGroup.append(row(button('Экспорт промптов JSON',()=>fileTrace('prompt-export',()=>download('pensieve-prompts.json',JSON.stringify({format:'pensieve-prompts',version:1,prompts:settings.prompts},null,2)))),button('Импорт промптов JSON',()=>this.act(async()=>{
             const f=await readFile('.json');if(!f)return;const data=JSON.parse(f.text);if(data.format!=='pensieve-prompts'||data.version!==1)throw Error('Неверный формат файла промптов.');
             const result=clone(settings.prompts);
             for(const type of ['summary','arc','volume']){const g=data.prompts?.[type];if(type==='volume'&&!g)continue;if(!g||!Array.isArray(g.presets)||!g.presets.length||g.presets.length>100)throw Error('Неверный список пресетов.');const ids=new Set();result[type].presets=g.presets.map(p=>{if(typeof p.id!=='string'||!p.id||ids.has(p.id)||typeof p.name!=='string'||!p.name.trim()||typeof p.text!=='string')throw Error('Неверные поля пресета.');ids.add(p.id);return{id:p.id,name:p.name,text:p.text,history:Array.isArray(p.history)?p.history.filter(h=>typeof h==='string'):[]};});result[type].selected=ids.has(g.selected)?g.selected:result[type].presets[0].id;}
-            if(await this.confirm('Импорт промптов','Добавить наборы пресетов из файла? Существующие варианты сохранятся; точные совпадения объединятся. Если промпта тома в старой копии нет, текущий промпт тома сохранится.')){settings.prompts=mergePromptGroups(settings.prompts,result);this.saveSettings();}
+            if(await this.confirm('Импорт промптов','Добавить наборы пресетов из файла? Точные совпадения объединятся. Если в копии отсутствует промпт тома, используется текущий промпт тома.'))await this.e.savePromptPresets(mergePromptGroups(settings.prompts,result,{activate:false}));
         },{code:'DATA-007',stage:'import',operation:'prompt-import'}))));
         if(!archive){this.diagnosticsView?.settings(maintenance);return;}
         const recovery=el('details',{class:'pv-recovery'});recovery.append(el('summary',{},'Восстановление'));archiveGroup.append(recovery);
@@ -1194,10 +1318,10 @@ export class UI {
         this.diagnosticsView?.settings(maintenance);
     }
     chapterBackupButton(session){
-        return button('Скачать резервную копию',()=>this.act(()=>this.exportFullBackup({session,includePromptDrafts:false})));
+        return button('Скачать резервную копию',()=>this.act(()=>this.exportFullBackup({session})));
     }
-    async exportFullBackup({session=this.e.session(),includePromptDrafts=true}={}) {
-        if(includePromptDrafts&&!await this.confirmPromptDrafts(Object.keys(LEVELS),'экспортом копии'))return;this.e.assert(session);const file=createBackup(this.e.archive(session),this.e.settings(),{key:session.key,name:String(this.e.host.context().chatId)}),date=new Date(),stamp=[date.getFullYear(),String(date.getMonth()+1).padStart(2,'0'),String(date.getDate()).padStart(2,'0')].join('-');
+    async exportFullBackup({session=this.e.session()}={}) {
+        this.e.assert(session);const file=createBackup(this.e.archive(session),this.e.settings(),{key:session.key,name:String(this.e.host.context().chatId)}),date=new Date(),stamp=[date.getFullYear(),String(date.getMonth()+1).padStart(2,'0'),String(date.getDate()).padStart(2,'0')].join('-');
         download(`Omut_Pamyati_${stamp}.json`,JSON.stringify(file,null,2));
     }
     async readFullBackup() {
@@ -1255,7 +1379,7 @@ export class UI {
         return this.e.generateSummary(session.chat.indexOf(range[0].ref),session.chat.indexOf(range.at(-1).ref),options);
     }
     async generating(fn,options={}) {
-        const session=this.e.session();if(!await this.confirmPromptDrafts([options.type??'summary'],'генерацией'))return null;this.e.assert(session);
+        const session=this.e.session();
         this.generationView??=new GenerationView(this.e,{
             makeDialog:(...args)=>this.makeDialog(...args),preview:draft=>{const done=this.preview(draft);return {done,dialog:this.editor};},
             onSaved:async draft=>{await this.episodeSaved(draft);this.postSaveRefresh();},
@@ -1424,7 +1548,7 @@ export class UI {
             if(saving||generating||editor.running||draft.commitId)return;
             generating=true;update();notice.textContent=continuation?'Продолжаю сводку…':'Повторяю генерацию…';
             try{
-                if(!await this.confirmPromptDrafts([draft.type],continuation?'продолжением':'повторной генерацией')||finished)return;
+                if(finished)return;
                 if(continuation)await this.e.continueDraft(draft,editor.sourceText());else await this.e.regenerate(draft);
                 if(!finished)editor.replace(draft.text);
                 notice.textContent='';
