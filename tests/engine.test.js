@@ -106,16 +106,17 @@ test('recovery verifies staged archive before its first hide, even if first save
  f.readFails=true;let hides=0;const native=f.host.hide;f.host.hide=async(...args)=>{hides++;return native(...args)};
  await assert.rejects(()=>f.e.recover('complete'));assert.equal(hides,0);assert.equal(f.c.chat[1].is_system,false);
 });
-test('chat deletion during awaited hide pauses persistence without hiding unrelated messages',async()=>{
+test('deleting a message outside the secured range does not stop the save or hide unrelated messages',async()=>{
  const f=fixture();let once=true;const native=f.host.hide;
  f.host.hide=async(...args)=>{await native(...args);if(once){once=false;f.c.chat.splice(0,1);}};
- await assert.rejects(()=>saved(f,1,2));
- assert.equal(f.e.busy,false);assert.equal(f.e.operation.state,'waiting');assert.ok(f.e.archive().pending);
+ await saved(f,1,2);
+ assert.equal(f.e.busy,false);assert.equal(f.e.operation.state,'saved');assert.equal(f.e.archive().pending,null);
  assert.equal(f.c.chat.find(m=>m.mes==='Исходник 3').is_system,false);
  assert.equal(f.c.chat.find(m=>m.mes==='Исходник 2').is_system,true);
 });
-test('pending save blocks ordinary generation until recovery',async()=>{
- const f=fixture();f.failSaveAt=1;await assert.rejects(()=>saved(f));const m=await f.e.memory();assert.equal(m.blocked,true);
+test('pending first save preserves the empty confirmed memory and prevents a conflicting record write',async()=>{
+ const f=fixture();f.failSaveAt=1;await assert.rejects(()=>saved(f));const m=await f.e.memory();assert.equal(m.blocked,false);assert.equal(m.text,'');
+ await assert.rejects(()=>f.e.generateSummary(3,4),/незавершённ/);
 });
 test('reordering selected sources after preview cannot save a summary with reversed chronology',async()=>{
  const f=fixture(),draft=await f.e.generateSummary(1,2);[f.c.chat[1],f.c.chat[2]]=[f.c.chat[2],f.c.chat[1]];
@@ -138,10 +139,10 @@ test('generation awaiting an obsolete refresh also waits for the latest injectio
  f.e.archive().entries[0].text='LATEST';const latest=f.e.refreshMemory();await new Promise(r=>setTimeout(r,0));
  releases[0](20);await new Promise(r=>setTimeout(r,0));assert.equal(oldFinished,false);releases[1](20);await Promise.all([old,latest]);assert.ok(f.host.injected.includes('LATEST'));
 });
-test('unconfirmed arc persistence leaves a recoverable commit journal and blocks generation',async()=>{
+test('unconfirmed arc persistence leaves a recoverable journal and keeps the previous chapters',async()=>{
  const f=fixture(),a=await saved(f,1,2),b=await saved(f,3,4),d=await f.e.generateArc([a.id,b.id]);
  f.failSaveAt=f.saves+1;await assert.rejects(()=>f.e.saveDraft(d,{title:'Arc',text:'ARC'}));
- assert.equal(f.e.archive().pending.type,'commit');assert.equal((await f.e.memory()).blocked,true);
+ assert.equal(f.e.archive().pending.type,'commit');assert.deepEqual((await f.e.memory()).entries.map(e=>e.id),[a.id,b.id]);
  await f.e.recover('complete');assert.equal(f.e.archive().pending,null);assert.equal(f.e.archive().entries.length,3);
 });
 test('memory larger than actual model context is blocked even when user limit is higher',async()=>{
@@ -178,7 +179,7 @@ test('saved volume preserves all descendants, injects once with later episodes, 
  const f=fixture(),pair=await chapters(f),draft=await f.e.generateVolume(pair.map(e=>e.id)),messages=JSON.stringify(f.c.chat);const v=await f.e.saveDraft(draft,{title:'Том №1',text:'VOLUME_ONLY'});
  assert.equal(f.e.archive().entries.length,7);assert.deepEqual(v.chapterIds,pair.map(e=>e.id));assert.equal(JSON.stringify(f.c.chat),messages);assert.ok(f.e.archive().entries.filter(e=>e.id!==v.id).every(e=>e.active===false));assert.ok(f.host.injected.includes('VOLUME_ONLY')&&!f.host.injected.includes('CHAPTER_A'));
  f.c.chat.push({name:'Игрок',mes:'Продолжение',extra:{},is_system:false});const later=await saved(f,8,8);await f.e.edit(later.id,{title:'Глава №5',text:'NEW_EPISODE'});assert.deepEqual((await f.e.memory()).entries.map(e=>e.id),[v.id,later.id]);
- await f.e.toggle(v.id,false);assert.deepEqual((await f.e.memory()).entries.map(e=>e.id),[later.id]);await f.e.toggle(pair[0].id,true);assert.ok((await f.e.memory()).entries.some(e=>e.id===pair[0].id));await f.e.toggle(v.id,true);await f.e.toggle(v.id,false);assert.equal(f.e.archive().entries.find(e=>e.id===pair[0].id).active,false);
+ await f.e.toggle(v.id,false);assert.deepEqual((await f.e.memory()).entries.map(e=>e.id),[later.id]);await f.e.toggle(pair[0].id,true);assert.ok((await f.e.memory()).entries.some(e=>e.id===pair[0].id));await assert.rejects(()=>f.e.toggle(v.id,true),/пересекаются/);await f.e.toggle(pair[0].id,false);await f.e.toggle(v.id,true);await f.e.toggle(v.id,false);assert.equal(f.e.archive().entries.find(e=>e.id===pair[0].id).active,false);
 });
 test('volume source edits and chat switches reject stale or unrelated results',async()=>{
  const f=fixture(),pair=await chapters(f),draft=await f.e.generateVolume(pair.map(e=>e.id));await f.e.edit(pair[0].id,{title:pair[0].title,text:'CHANGED'});await assert.rejects(()=>f.e.saveDraft(draft,{title:'V',text:draft.text}),/измен/i);
@@ -190,7 +191,7 @@ test('volume generation refuses empty/duplicate/wrong source levels and missing 
 });
 test('volume pending-save recovery reuses the durability journal and never hides messages',async()=>{
  const f=fixture(),pair=await chapters(f),draft=await f.e.generateVolume(pair.map(e=>e.id));f.failSaveAt=f.saves+1;const messages=JSON.stringify(f.c.chat);
- await assert.rejects(()=>f.e.saveDraft(draft,{title:'V',text:'VOLUME'}));assert.equal(f.e.archive().pending.type,'commit');assert.equal((await f.e.memory()).blocked,true);await f.e.recover('complete');assert.equal(f.e.archive().pending,null);assert.equal(f.e.archive().entries.length,7);assert.equal(JSON.stringify(f.c.chat),messages);
+ await assert.rejects(()=>f.e.saveDraft(draft,{title:'V',text:'VOLUME'}));assert.equal(f.e.archive().pending.type,'commit');assert.deepEqual((await f.e.memory()).entries.map(e=>e.id),pair.map(e=>e.id));await f.e.recover('complete');assert.equal(f.e.archive().pending,null);assert.equal(f.e.archive().entries.length,7);assert.equal(JSON.stringify(f.c.chat),messages);
 });
 test('linked children cannot be deleted silently, while deleting a volume retains every child',async()=>{
  const f=fixture(),pair=await chapters(f),draft=await f.e.generateVolume(pair.map(e=>e.id)),v=await f.e.saveDraft(draft,{title:'V',text:'VOLUME'});
@@ -250,11 +251,11 @@ test('interrupted complete-backup commit remains recoverable without touching fo
 });
 test('restored active memory cannot duplicate unhidden source messages already present in the target chat',async()=>{
  const f=fixture();await saved(f);const copy=fullCopy(f);f.c.chatId='new';f.c.chatMetadata={};for(const m of f.c.chat){m.is_system=false;delete m.extra?.[KEY]?.exclusion;}const before=JSON.stringify(f.c.chat);
- await assert.rejects(()=>f.e.restoreBackup(copy,{activate:true}),/сообщен|исход/i);assert.deepEqual(f.c.chatMetadata,{});await f.e.restoreBackup(copy);await f.e.toggle(f.e.archive().entries[0].id,true);assert.equal((await f.e.memory()).blocked,true);assert.equal(f.host.injected,'');assert.equal(JSON.stringify(f.c.chat),before);
+ await assert.rejects(()=>f.e.restoreBackup(copy,{activate:true}),/сообщен|исход/i);assert.deepEqual(f.c.chatMetadata,{});await f.e.restoreBackup(copy);await assert.rejects(()=>f.e.toggle(f.e.archive().entries[0].id,true),/сообщен|исход/i);assert.equal((await f.e.memory()).text,'');assert.equal(f.host.injected,'');assert.equal(JSON.stringify(f.c.chat),before);
 });
 
 for(const exclude of [false,true])test(`retry after final readback failure reuses the same draft commit, Hide=${exclude}`,async()=>{
- const f=fixture();f.e.settings().exclude=exclude;const d=await f.e.generateSummary(1,2),native=f.host.read;let reads=0;const final=exclude?4:3;f.host.read=async()=>{if(++reads>=final)throw Error('Final read failed');return native();};
+ const f=fixture();f.e.settings().exclude=exclude;const d=await f.e.generateSummary(1,2),native=f.host.read;f.host.read=async()=>{const disk=await native();if(disk.metadata[KEY]?.pending===null)throw Error('Final read failed');return disk;};
  await assert.rejects(()=>f.e.saveDraft(d,{title:'One',text:d.text}));assert.ok(f.e.archive().pending,'unknown final confirmation stays pending');const id=f.e.archive().entries[0].id;f.host.read=native;const entry=await f.e.saveDraft(d,{title:'One',text:d.text});assert.equal(f.e.archive().entries.length,1);assert.equal(entry.id,id);assert.equal(entry.version,1);assert.equal(f.e.archive().entries.filter(e=>e.active).length,1);
 });
 test('full restore rejects malformed nested record versions before any write',async()=>{

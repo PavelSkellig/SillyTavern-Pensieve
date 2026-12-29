@@ -166,7 +166,7 @@ export class MemoryEcho {
             output=output.filter(m=>!(m.tool_call_id&&ids.has(m.tool_call_id))&&!m.tool_calls?.some(t=>ids.has(t.id)));
         }
         if(delivered&&job.session){
-            const ids=trace({code:'MEM-008',stage:'sources',operation:'context'},()=>memorySources(this.engine.memoryArchive(job.session).entries,job.session.chat,job.session.key,job.memory.entries).ids);
+            const ids=trace({code:'MEM-008',stage:'sources',operation:'context'},()=>memorySources(job.memory.coverageEntries??this.engine.memoryArchive(job.session).entries,job.session.chat,job.session.key,job.memory.entries).ids);
             if([...job.memory.sourceIds].some(id=>!ids.has(id)))throw tagError(Error('Исходные сообщения изменились во время сборки памяти. Повторите запрос.'),{code:'MEM-008',stage:'sources',reason:'source-changed'});
             const assembled=Array.isArray(output)?output.map(message=>typeof message.content==='string'?message.content:Array.isArray(message.content)?message.content.filter(part=>part?.type==='text').map(part=>part.text).join(''):'').join('\n'):output;
             const after=await trace({code:'MEM-005',stage:'tokens',operation:'context'},()=>this.host.count(assembled));this.assert(job);const l=this.host.limits();

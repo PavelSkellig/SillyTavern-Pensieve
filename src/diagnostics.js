@@ -98,6 +98,18 @@ function safeBackupRecovery(value){
     return {kind:enumValue(recoveryKinds,value.kind,'none'),operationId,stage:enumValue(recoveryStages,value.stage,'confirm'),checked:value.checked===true,outcome:enumValue(recoveryOutcomes,value.outcome,'unknown'),reason:enumValue(recoveryReasons,value.reason,'unknown'),action:enumValue(recoveryActions,value.action,'retry')};
 }
 function backupRecoveryText(value){const r=safeBackupRecovery(value);return r?[`Обнаруженная операция: ${recoveryKinds[r.kind]}`,`ID операции: ${r.operationId??'не задан'}`,`Этап операции: ${recoveryStages[r.stage]}`,`Наличие на сервере проверено: ${r.checked?'да':'нет'}`,`Результат: ${recoveryOutcomes[r.outcome]}`,`Почему остановлено: ${recoveryReasons[r.reason]}`,`Безопасное действие: ${recoveryActions[r.action]}`].join('\n'):'';}
+function safeRecordRecovery(value){
+    if(!value||!Object.hasOwn(generationLevels,value.level))return null;
+    const safeId=id=>safeBackupRecovery({operationId:id}).operationId;
+    return {id:safeId(value.id),operationId:safeId(value.operationId),level:value.level,version:count(value.version),
+        expected:count(value.expected),found:count(value.found),action:value.action==='rebind'?'rebind':'inspect'};
+}
+function recordRecoveryText(value){
+    const item=safeRecordRecovery(value);
+    return item?[`Запись: ${generationLevels[item.level]} · ${item.id??'—'} · версия ${item.version??'—'}`,
+        `Операция: ${item.operationId??'—'}`,`Источников: ${item.found??'—'} из ${item.expected??'—'}`,
+        item.action==='rebind'?'Действие: проверить или выбрать исходники заново.':'Действие: сверить сохранённую версию.'].join('\n'):'';
+}
 export function tagError(error,meta={}){
     error=objectError(error);const old=tags.get(error)??{},merged={...Object.fromEntries(Object.entries(meta).filter(([,v])=>v!==undefined)),...Object.fromEntries(Object.entries(old).filter(([,v])=>v!==undefined))};
     if(old.operation==='unknown'&&meta.operation)merged.operation=meta.operation;
@@ -140,12 +152,13 @@ function classify(error,meta){
         else if(raw==='Failed to fetch'||raw==='NetworkError when attempting to fetch resource.')reason='network';
     }
     return {code,reason,stage,kind,http,apiCode,messageId:knownMessages.get(raw)??null,operation:enumValue(OPERATIONS,meta.operation,'unknown'),severity:severities.has(meta.severity)?meta.severity:code==='GEN-006'?'info':code==='UI-001'?'warning':'error',status:statuses.has(meta.status)?meta.status:code==='GEN-006'?'canceled':meta.severity==='warning'||code==='UI-001'?'warning':'error',frames:safeFrames(read(error,'stack')),backupRecovery:safeBackupRecovery(meta.backupRecovery),
-        translation:meta.operation==='translate'?safeTranslation(meta.translation):null,apiText:provider?.apiText??null};
+        recordRecovery:safeRecordRecovery(meta.recordRecovery),translation:meta.operation==='translate'?safeTranslation(meta.translation):null,apiText:provider?.apiText??null};
 }
 function validEntry(value){
     if(!value||!Object.hasOwn(ERRORS,value.code)||!Number.isFinite(value.time)||value.time<0||value.time>9e12)return null;
     const e={id:typeof value.id==='string'&&/^\d+-\d+$/.test(value.id)?value.id:'0-0',time:value.time,lastTime:Number.isFinite(value.lastTime)&&value.lastTime>=value.time&&value.lastTime<=9e12?value.lastTime:value.time,repeats:count(value.repeats)||1,code:value.code,reason:enumValue(REASONS,value.reason,'unknown'),stage:enumValue(STAGES,value.stage,ERRORS[value.code].stage),operation:enumValue(OPERATIONS,value.operation,'unknown'),kind:classes.has(value.kind)?value.kind:'Error',messageId:Object.hasOwn(STATIC_MESSAGES,value.messageId)?value.messageId:null,http:Number.isInteger(value.http)&&value.http>=100&&value.http<=599?value.http:null,apiCode:apiCodes.has(value.apiCode)?value.apiCode:null,severity:severities.has(value.severity)?value.severity:'error',status:statuses.has(value.status)?value.status:'error',version:version(value.version)??VERSION,stVersion:version(value.stVersion),...safeSnapshot(value),frames:Array.isArray(value.frames)?value.frames.filter(f=>files.has(f.file)&&Number.isInteger(f.line)&&f.line>=0&&f.line<1e6&&Number.isInteger(f.column)&&f.column>=0&&f.column<1e6).slice(0,8).map(f=>({file:f.file,line:f.line,column:f.column})):[]};
     e.backupRecovery=safeBackupRecovery(value.backupRecovery);
+    e.recordRecovery=safeRecordRecovery(value.recordRecovery);
     if(e.operation==='translate'){
         e.translation=safeTranslation(value.translation);
         e.apiText=typeof value.apiText==='string'?publicApiTexts.get(value.apiText.toLowerCase())??null:null;
@@ -155,7 +168,7 @@ function validEntry(value){
 export function describeError(value){
     const e=validEntry(value);if(!e)return null;
     const reason=(e.reason==='unknown'&&e.messageId?'Обнаружено: '+STATIC_MESSAGES[e.messageId]:REASONS[e.reason])+(e.http?' Получен HTTP '+e.http+'.':'');
-    const recovery=backupRecoveryText(e.backupRecovery), t=e.translation;
+    const recovery=backupRecoveryText(e.backupRecovery)||recordRecoveryText(e.recordRecovery), t=e.translation;
     const translation=t?[`Запись: ${generationLevels[t.level]}${t.number>0?' №'+t.number:''}`,
         `Модель: ${t.model??'не определена'}`,
         `Профиль подключения: ${t.mode==='current'?'Текущее подключение SillyTavern':t.profile??'не определён'}`].join('\n'):'';
@@ -216,7 +229,7 @@ export class Diagnostics {
             if(!entry)return null;
             if(seen?.key===this.key){const previous=this.records.find(e=>e.id===seen.id);if(previous){const rank={info:0,warning:1,error:2};if(rank[entry.severity]>rank[previous.severity]||entry.status==='blocked'&&previous.status!=='blocked'){this.records=this.records.filter(e=>e!==previous);this.records.push(previous);Object.assign(previous,{severity:entry.severity,status:entry.status,lastTime:time,macroUsed:entry.macroUsed,generation:entry.generation});this.persist();this.emit(previous,meta.notify!==false);}return structuredClone(previous);}}
             while(this.records.some(e=>e.id===entry.id))entry.id=`${time}-${++this.serial}`;
-            const signature=e=>JSON.stringify([e.code,e.reason,e.stage,e.operation,e.kind,e.http,e.apiCode,e.messageId,e.frames,e.mode,e.macroUsed,e.generation,e.status,e.severity,e.backupRecovery]);
+            const signature=e=>JSON.stringify([e.code,e.reason,e.stage,e.operation,e.kind,e.http,e.apiCode,e.messageId,e.frames,e.mode,e.macroUsed,e.generation,e.status,e.severity,e.backupRecovery,e.recordRecovery]);
             const repeated=entry.operation==='translate'?null:this.records.find(e=>time-e.lastTime<60000&&time>=e.lastTime&&signature(e)===signature(entry));
             if(repeated){this.records=this.records.filter(e=>e!==repeated);this.records.push(repeated);repeated.lastTime=time;repeated.repeats=Math.min(1e7,repeated.repeats+1);this.seen.set(error,{key:this.key,id:repeated.id});this.persist();this.emit(repeated,false);return structuredClone(repeated);}
             this.records.push(entry);this.records=this.records.slice(-20);this.seen.set(error,{key:this.key,id:entry.id});this.persist();

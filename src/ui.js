@@ -208,8 +208,8 @@ export class UI {
             else if(saved.ref)found=chat.includes(saved.ref)?[chat.indexOf(saved.ref)]:[];
             else found=chat.map((m,i)=>matchesSourceFingerprint(m,saved.hash)?i:-1).filter(i=>i>=0);
             const index=found.length===1?found[0]:null;
-            if(index===null||!matchesSourceFingerprint(chat[index],saved.hash)){this.rangeEdges[edge]=null;this[edge]=null;this.rangeWarning='Выбранная граница изменена, удалена или неоднозначна. Укажите её заново.';}
-            else{saved.index=index;saved.ref=chat[index];this[edge]=index;}
+            if(index===null){this.rangeEdges[edge]=null;this[edge]=null;this.rangeWarning='Выбранная граница удалена или неоднозначна. Укажите её заново.';}
+            else{saved.index=index;saved.ref=chat[index];saved.hash=fingerprint(chat[index]);this[edge]=index;}
         }
         this.persistRange();
     }
@@ -323,10 +323,11 @@ export class UI {
         this.syncOperationDock();
         this.resumeDirty=false;
     }
-    minimize() {if(!this.panel.open)return;this.windowState='minimized';this.panel.close();this.syncOperationDock();}
+    minimize() {if(!this.panel.open)return;this.dismissStatusMenu?.();this.windowState='minimized';this.panel.close();this.syncOperationDock();}
     restore() {this.open();}
     async close() {
         if(this.tab==='prompts'&&!await this.leavePromptDraft())return;
+        this.dismissStatusMenu?.();
         this.windowState='closed';this.restoreDock.hidden=true;this.panel.close();
     }
     syncOperationDock(){
@@ -399,6 +400,7 @@ export class UI {
         }
     }
     async render(snapshot=null,{resetMemory=false}={}) {
+        this.dismissStatusMenu?.();
         const stamp=++this.renderId;this.applyTheme();
         this.rememberView();this.content.dataset.ready='false';
         this.content.dataset.view=this.tab;
@@ -436,7 +438,8 @@ export class UI {
         if(bytes(archive)>WARN_ARCHIVE_BYTES)this.content.append(el('div',{class:'pv-warning'},'Архив больше 5 MiB. Сохраните резервную копию JSON.'));
         if(this.tab==='home')this.home(archive,session);
         if(this.tab==='archive')this.archiveView(archive);
-        if(this.tab==='memory')this.memoryView(archive,stamp,{resetMemory});
+        if(this.tab==='memory')await this.memoryView(archive,stamp,{resetMemory});
+        if(stamp!==this.renderId)return;
         this.restoreView({resetMemory});
     }
     async macroNote(node,pill,position,usage){
@@ -676,7 +679,15 @@ export class UI {
         // Membership is independent of activation; the engine's covering list
         // still exclusively controls suppression and activation availability.
         const parents=state.parents;
-        const badge=el('span',{},state.label);badge.className=`pv-memory-status pv-memory-${state.kind}`;
+        const statusLabel=e.type==='volume'&&state.effective?'Активен':state.label;
+        const badge=activeView?button(statusLabel,()=>this.showStatusMenu(badge,e,session,state)):el('span',{},statusLabel);
+        badge.className=`pv-memory-status pv-memory-${state.kind}`;
+        if(activeView){
+            badge.classList.add('pv-memory-status-button');
+            badge.setAttribute('aria-expanded','false');
+            badge.setAttribute('aria-label',`Статус ${display}: ${statusLabel}`);
+            badge.append(outlineIcon('chevron'));
+        }
         const glyph=el('i',{class:'fa-solid '+(state.kind==='active'?'fa-circle':'fa-circle-dot'),'aria-hidden':'true'});badge.prepend(glyph);
         const language=memoryVersion(e).language;
         heading.append(el('h4',{},number),el('span',{class:'pv-memory-language',title:'Выбранный язык памяти'},language),badge);main.append(heading);if(subtitle)main.append(el('p',{class:'pv-record-subtitle'},subtitle));top.append(mark,main);card.append(top);
@@ -718,7 +729,7 @@ export class UI {
         if(e.needsReview){heading.append(el('span',{class:'pv-gate-status'},'Требует проверки'));details.append(el('p',{class:'pv-status-note'},'Требует проверки: исходная запись или сообщение изменились.'));}
         for(const ancestor of state.ancestors.filter(a=>!parents.includes(a)))details.append(button(relationLabel(ancestor,archive.entries),()=>this.editEntry(ancestor,false)));
         if(e.type!=='summary')details.append(button('Показать содержимое',()=>this.showContents(e)));
-        const toggle=iconButton(e.active?'Убрать из памяти':'Добавить в память',()=>this.act(()=>{this.e.assert(session);return this.e.toggle(e.id,!e.active);}),e.active?'fa-trash-can':'fa-plus');toggle.disabled=!e.active&&state.covering.length>0;
+        const toggle=iconButton(e.active?'Убрать из памяти':'Добавить в память',()=>this.setRecordActivation(e,!e.active,session),e.active?'fa-trash-can':'fa-plus');
         const actions=row(iconButton('Открыть',()=>this.editEntry(e,false),'fa-book-open'),iconButton('Изменить',()=>this.editEntry(e,true),'fa-pen'),toggle);actions.classList.add('pv-entry-actions');if(activeView)card.append(actions);else details.append(actions);
         details.append(row(button('Скопировать',()=>this.act(()=>copy(e.text))),button('Экспорт .txt',()=>download(`${e.type}-${e.id}.txt`,`${e.title}\n\n${e.text}`,'text/plain')),button('Перегенерировать',()=>this.act(()=>this.regenerateEntry(e))),button(e.type==='summary'?'Удалить главу':'Удалить',()=>this.act(async()=>{
             if(e.type==='summary')return this.deleteChapterFromArchive(session,e.id);
@@ -735,6 +746,63 @@ export class UI {
             const r=await this.e.restore(e.id);if(r.issues.length)this.showNotice(`Восстановление выполнено частично: ${r.issues.length} источников изменены или недоступны. Их состояние сохранено.`);
         })));
         card.append(details);return card;
+    }
+    async setRecordActivation(entry,active,session){
+        if(this.statusTask)return;
+        this.statusTask=true;
+        try{
+            this.e.assert(session);
+            const plan=this.e.activationPlan(entry.id,active,session);
+            if(!plan.changed)return;
+            if(!active&&(plan.missingContext||plan.unlinked)){
+                const warning=plan.missingContext
+                    ?`Из контекста могут выпасть события: ${plan.missingContext} исходных сообщений скрыты. Вложенные записи останутся в архиве.`
+                    :'События из этой записи могут выпасть из контекста. Вложенные записи останутся в архиве.';
+                if(!await this.confirm('Перевести запись в архив?',warning,session,'В архив'))return;
+            }
+            try{await this.e.toggle(entry.id,active,{session,version:entry.version});}
+            catch(error){this.showNotice(this.issue(error,{operation:'record-recovery',notify:false}));}
+            if(this.isCurrentSession())await this.refresh(true);
+        }catch(error){this.showNotice(error.message);}
+        finally{this.statusTask=false;}
+    }
+    showStatusMenu(anchor,entry,session,state){
+        const expanded=anchor.getAttribute('aria-expanded')==='true';
+        this.dismissStatusMenu?.();
+        if(expanded||this.statusTask)return;
+        const label=entry.type==='volume'?'Активен':'Активна';
+        const menu=el('div',{id:'pv-status-menu',class:'pv-status-menu',role:'group','aria-label':`Статус ${LEVELS[entry.type].genitive}`});
+        menu.append(el('strong',{},`Статус ${LEVELS[entry.type].genitive}`));
+        const controller=new AbortController(),options={signal:controller.signal};
+        const close=(focus=false)=>{
+            controller.abort();anchor.setAttribute('aria-expanded','false');anchor.removeAttribute('aria-controls');
+            menu.remove();this.dismissStatusMenu=null;
+            if(focus&&anchor.isConnected)anchor.focus({preventScroll:true});
+        };
+        this.dismissStatusMenu=close;
+        for(const [active,text]of [[true,label],[false,'В архиве']]){
+            const option=button('',()=>{
+                close(true);
+                if(active!==entry.active)return this.setRecordActivation(entry,active,session);
+            });
+            option.setAttribute('aria-pressed',String(entry.active===active));
+            option.append(el('span',{},`${entry.active===active?'✓  ':''}${text}`),
+                el('small',{},active?(state.gate?'Передача зависит от состояния памяти':'Включить в контекст'):'Исключить из контекста'));
+            menu.append(option);
+        }
+        this.panel.append(menu);
+        anchor.setAttribute('aria-expanded','true');anchor.setAttribute('aria-controls',menu.id);
+        const panel=this.panel.getBoundingClientRect(),target=anchor.getBoundingClientRect(),box=menu.getBoundingClientRect();
+        const top=target.bottom+box.height<panel.bottom-8?target.bottom+5:target.top-box.height-5;
+        menu.style.left=`${Math.max(8,Math.min(panel.width-box.width-8,target.right-panel.left-box.width))}px`;
+        menu.style.top=`${Math.max(8,Math.min(panel.height-box.height-8,top-panel.top))}px`;
+        document.addEventListener('pointerdown',event=>{if(!menu.contains(event.target)&&!anchor.contains(event.target))close();},{...options,capture:true});
+        document.addEventListener('keydown',event=>{
+            if(event.key==='Escape'){event.preventDefault();event.stopPropagation();close(true);}
+        },{...options,capture:true});
+        this.content.addEventListener('scroll',()=>close(),options);
+        window.addEventListener('resize',()=>close(),options);
+        menu.querySelector('[aria-pressed="true"]')?.focus({preventScroll:true});
     }
     async deleteChapterFromArchive(session,id){
         this.e.assert(session);
@@ -859,7 +927,11 @@ export class UI {
         const section=this.content?.querySelector('.pv-memory-inspection');
         if(section)this.paintMemoryInspection(section,this.isCurrentSession()?this.renderSession:null);
     }
-    memoryView(archive,stamp,{resetMemory=false}={}) {
+    async memoryView(archive,stamp,{resetMemory=false}={}) {
+        const session=this.renderSession;
+        const pending=await this.e.recoveryItems?.(session).catch(error=>{
+            this.issue(error,{code:'DATA-005',stage:'read',notify:false});return [];
+        })??[];
         const memory=this.lastMemory,state=this.viewState;if(stamp!==this.renderId)return;
         const entryIds=new Set(archive.entries.map(entry=>entry.id));
         for(const key of Object.values(SELECTION_KEYS))this[key]=this[key].filter(id=>entryIds.has(id));
@@ -868,7 +940,8 @@ export class UI {
         const help=el('div',{id:'pv-memory-help',class:'pv-memory-help',hidden:true});
         this.content.append(this.memoryUsage(memory,help));
         for(const warning of memory.orderWarnings??[])this.content.append(el('p',{class:'pv-warning'},warning));
-        const index=hierarchyIndex(archive.entries),covered=new Set(state.current.flatMap(e=>[e.id,...index.descendants(e)])),archived=archive.entries.filter(e=>!covered.has(e.id)),eligible=new Set(archived.map(e=>e.id)),roots=archived.filter(e=>!(index.parents.get(e.id)??[]).some(parent=>eligible.has(parent.id))),displayed=new Set();
+        const pendingIds=new Set(pending.filter(note=>note.intent!=='delete').map(note=>note.entryId));
+        const index=hierarchyIndex(archive.entries),covered=new Set(state.current.flatMap(e=>[e.id,...index.descendants(e)])),archived=archive.entries.filter(e=>!covered.has(e.id)&&!pendingIds.has(e.id)),eligible=new Set(archived.map(e=>e.id)),roots=archived.filter(e=>!(index.parents.get(e.id)??[]).some(parent=>eligible.has(parent.id))),displayed=new Set();
         const saved=this.workspaceViews?.get(JSON.stringify([this.renderSession?.key??null,'memory'])),openTree=new Set(saved?.openTree??[]);
         const nodeFor=entry=>{
             if(displayed.has(entry.id)){const reference=iconButton(entryDisplayTitle(entry,archive.entries)+' · связанная запись',()=>this.editEntry(entry,false),'fa-link');reference.classList.add('pv-tree-reference');return reference;}
@@ -894,8 +967,125 @@ export class UI {
             }else section.append(heading,el('p',{class:'pv-memory-description'},'Сохранённые записи, которые сейчас не участвуют в передаче модели. Статистика каждого уровня хранится отдельно.'));
             if(!entries.length)section.append(el('p',{class:'pv-muted'},name==='current'?'В передаваемом блоке нет активных записей.':'Отдельных архивных записей нет.'));
             for(const entry of entries)section.append(nodeFor(entry));this.content.append(section);
-            if(name==='current')this.content.append(this.memoryReport(this.renderSession,memory,archive));
+            if(name==='current'){
+                const waiting=pending.filter(note=>note.intent!=='delete');
+                if(waiting.length){
+                    const recovery=el('section',{class:'pv-memory-section pv-memory-waiting'});
+                    recovery.append(el('h3',{},'Ожидает активации'));
+                    for(const note of waiting)recovery.append(this.recoveryCard(note,session));
+                    this.content.append(recovery);
+                }
+                this.content.append(this.memoryReport(this.renderSession,memory,archive));
+            }
         }
+    }
+    canRebind(note){return note.review!=='version'&&!['delete','activation','restore'].includes(note.intent)&&!this.e.isPlainEdit(note);}
+    recoveryCard(note,session){
+        const entry=note.archive.entries.find(item=>item.id===note.entryId);
+        const card=el('article',{class:'pv-recovery-card','data-recovery-id':note.operationId});
+        const heading=el('div',{class:'pv-recovery-card-heading'});
+        heading.append(el('h4',{},entryDisplayTitle(entry,note.archive.entries)),el('span',{class:'pv-gate-status'},'Требуется проверка'));
+        const sourceLabel=entry.type==='summary'&&entry.sources.length
+            ?`Сообщения ${entry.sources[0].index+1}–${entry.sources.at(-1).index+1}`
+            :`Входящих записей: ${childrenIds(entry).length}`;
+        const check=this.e.sourceCheck(note,this.e.archive(session),session.chat);
+        card.append(heading,el('p',{class:'pv-muted'},`${memoryVersion(entry).language} · ${sourceLabel} · Версия ${entry.version}`),
+            el('strong',{},note.checkpoint?'Текст сохранён. Изменение статуса ещё не подтверждено.':'Сохранение не подтверждено.'),
+            el('p',{class:'pv-muted'},note.review==='version'?'Сохранённая версия изменилась. Сверьте её с черновиком.':
+                check.issues.length?`Источники изменились. Найдено ${check.found} из ${check.expected}.`:'Готовый текст доступен для просмотра и копирования.'));
+        const retry=button(note.checkpoint?'Повторить активацию':'Повторить сохранение / завершить',async()=>{
+            if(retry.disabled)return;
+            retry.disabled=true;
+            try{this.e.assert(session);await this.act(()=>this.e.retryRecord(note.operationId));}
+            finally{retry.disabled=false;}
+        },true);
+        card.append(retry);
+        if(this.canRebind(note))card.append(button(entry.type==='summary'?'Выбрать диапазон заново':'Выбрать записи заново',()=>this.openRecoveryEditor(note,session,true)));
+        card.append(button('Посмотреть незавершённый результат',()=>this.openRecoveryEditor(note,session)));
+        return card;
+    }
+    async openRecoveryFor(operationId=null,entryId=null){
+        const session=this.e.session(),notes=await this.e.recoveryItems(session);
+        const note=notes.find(item=>operationId?item.operationId===operationId:entryId?item.entryId===entryId:item.intent!=='delete');
+        if(note&&note.intent!=='delete')this.openRecoveryEditor(note,session);
+        else this.showNotice('Незавершённого результата для просмотра нет.');
+    }
+    openRecoveryEditor(note,session,rebind=false){
+        this.e.assert(session);
+        const entry=note.archive.entries.find(item=>item.id===note.entryId),archive=this.e.archive(session);
+        const {dialog,body}=this.makeDialog(rebind?'Новая привязка источников':'Незавершённый результат',true);
+        const title=el('input',{value:entry.title,'aria-label':'Название черновика'}),text=el('textarea',{'aria-label':'Русский оригинал'},entry.text);
+        title.readOnly=text.readOnly=!rebind;
+        const english=entry.translation?el('textarea',{readonly:'true','aria-label':'Английский перевод'},entry.translation.text):null;
+        const status=el('p',{class:'pv-warning',role:'status',hidden:true});
+        const originalCheck=this.e.sourceCheck(note,archive,session.chat);
+        body.append(el('p',{class:'pv-muted'},`Версия ${entry.version} · ${memoryVersion(entry).language} · Источники: ${originalCheck.found} из ${originalCheck.expected}`));
+        if(originalCheck.issues.length){
+            const names={missing:'не найден',changed:'изменён',ambiguous:'неоднозначен',range:'состав или порядок диапазона изменился'};
+            const list=el('ul');
+            for(const issue of originalCheck.issues){
+                const child=archive.entries.find(item=>item.id===issue.id)??note.archive.entries.find(item=>item.id===issue.id);
+                const label=issue.source?`Сообщение ${issue.source.index+1}`:child?entryDisplayTitle(child,archive.entries):'Входящая запись';
+                list.append(el('li',{},`${label} · ${names[issue.reason]??'требует проверки'}`));
+            }
+            body.append(list);
+        }
+        const forms=el('div');
+        body.append(forms,field('Название',title),field('Оригинал',text));
+        if(english)body.append(field('English',english));
+        const both=()=>[title.value,text.value,english?.value].filter(Boolean).join('\n\n');
+        const actions=row(button('Скопировать',()=>copy(both())),button('Экспорт .txt',()=>download('pensieve-recovery.txt',both(),'text/plain')));
+        body.append(status,actions);
+        let binding;
+        if(rebind&&entry.type==='summary'){
+            const first=el('input',{type:'number',min:1,max:session.chat.length,value:entry.sources.length?entry.sources[0].index+1:''});
+            const last=el('input',{type:'number',min:1,max:session.chat.length,value:entry.sources.length?entry.sources.at(-1).index+1:''});
+            const difference=el('p',{class:'pv-muted'});
+            const summarize=()=>{
+                try{
+                    const range=captureRange(session.chat,Number(first.value)-1,Number(last.value)-1);
+                    const oldIds=new Set(entry.sources.map(source=>source.id));
+                    difference.textContent=`Новый диапазон: ${range.length} сообщений. Совпадает по ID: ${range.filter(source=>oldIds.has(source.id)).length} из ${entry.sources.length}.`;
+                }catch{difference.textContent='Выберите корректный диапазон сообщений.';}
+            };
+            first.oninput=last.oninput=summarize;summarize();
+            const range=el('div',{class:'pv-range'});range.append(field('Первое сообщение',first),field('Последнее сообщение',last));
+            forms.append(range,difference);
+            binding=()=>({range:captureRange(session.chat,Number(first.value)-1,Number(last.value)-1)});
+        }else if(rebind){
+            const original=childrenIds(entry),available=archive.entries.filter(item=>item.type===LEVELS[entry.type].sourceType);
+            const choices=original.filter(id=>available.some(item=>item.id===id)),difference=el('p',{class:'pv-muted'});
+            const summarize=()=>{
+                const titleFor=id=>{const item=available.find(candidate=>candidate.id===id);return item?entryDisplayTitle(item,archive.entries):'отсутствующая запись';};
+                difference.textContent=`Было: ${original.map(titleFor).join(', ')}. Новый порядок: ${choices.map(titleFor).join(', ')||'не выбрано'}.`;
+            };
+            for(const item of available){
+                const check=el('input',{type:'checkbox',checked:choices.includes(item.id)});
+                check.onchange=()=>{if(check.checked)choices.push(item.id);else choices.splice(choices.indexOf(item.id),1);summarize();};
+                forms.append(field(entryDisplayTitle(item,archive.entries),check));
+            }
+            forms.prepend(difference);summarize();
+            binding=()=>({ids:[...choices]});
+        }
+        const execute=async(action,control)=>{
+            if(control.disabled)return;
+            control.disabled=true;status.hidden=true;
+            try{this.e.assert(session);await action();dialog.close();await this.refresh(true);}
+            catch(error){status.textContent=error.message;status.hidden=false;this.issue(error,{operation:'record-recovery',notify:false});}
+            finally{control.disabled=false;}
+        };
+        const apply=button(rebind?'Подтвердить новую привязку':note.checkpoint?'Повторить активацию':'Повторить сохранение / завершить',()=>execute(()=>{
+            if(!rebind)return this.e.retryRecord(note.operationId);
+            const value=text.value===editorDisplay(entry.text)?entry.text:text.value;
+            return this.e.rebindRecord(note.operationId,binding(),{title:title.value,text:value,translation:entry.translation},{session});
+        },apply),true);
+        actions.prepend(apply);
+        if(!rebind&&this.canRebind(note))actions.append(button(entry.type==='summary'?'Выбрать диапазон заново':'Выбрать записи заново',()=>{
+            dialog.close();this.openRecoveryEditor(note,session,true);
+        }));
+        actions.append(button('Закрыть',()=>dialog.close()));
+        dialog.onclose=()=>dialog.remove();
+        dialog.showModal();
     }
     updateMemorySelection() {
         const selected=this.chosen.length+this.chaptersChosen.length+this.volumesChosen.length;
@@ -1327,9 +1517,12 @@ export class UI {
         if(!archive){this.diagnosticsView?.settings(maintenance);return;}
         const recovery=el('details',{class:'pv-recovery'});recovery.append(el('summary',{},'Восстановление'));archiveGroup.append(recovery);
         if(archive.pending?.type==='backup')recovery.append(el('p',{class:'pv-muted'},'Завершение повторно проверит целую копию и выбранные промпты/настройки. «Оставить копию в архиве без активности» сохранит её тексты, отключит все записи и вернёт выбранные общие разделы в состояние до восстановления. Прежний архив после подтверждённой замены это действие не возвращает.'));
-        recovery.append(button('Посмотреть незавершённый результат',()=>this.act(async()=>{const session=this.e.session(),note=await this.e.pendingReceipt(session);if(!note){this.showNotice('Незавершённого результата нет.');return;}if(note.intent==='delete'){this.showNotice('Удаление главы ожидает проверки сервера. Используйте «Повторить сохранение / завершить».');return;}const entry=note.archive.entries.find(e=>e.id===note.entryId);this.textDialog('Незавершённый результат',entry.title+'\n\n'+entry.text);})));
+        recovery.append(button('Посмотреть незавершённый результат',()=>this.openRecoveryFor()));
         const retry=button('Повторить сохранение / завершить',()=>this.act(()=>this.e.recover('complete')));
         const cancel=button(archive.pending?.type==='backup'?'Оставить копию в архиве без активности':'Вернуть исходники незавершённой операции',()=>this.act(async()=>{
+            if(!await this.confirm('Подтвердить восстановление?',archive.pending?.type==='backup'
+                ?'Копия останется в архиве без активности. Общие настройки вернутся к состоянию до восстановления.'
+                :'Будут отменены только подтверждённые изменения этой операции. Сообщения, скрытые вручную или другой записью, останутся скрыты.',this.e.session()))return;
             const result=await this.e.recover('restore');
             if(result?.status==='canceled')this.showNotice(cancel.dataset.deletion==='true'?'Удаление отменено. Глава сохранена.':'Неподтверждённое изменение главы отменено.');
             else if(cancel.dataset.deletion==='true'&&result?.status==='saved')this.showNotice('Сервер уже подтвердил удаление главы.');
@@ -1337,6 +1530,10 @@ export class UI {
         }));
         recovery.append(row(retry,cancel));
         const session=this.e.optionalSession();
+        if(session)this.e.recoveryItems(session).then(items=>{
+            if(!recovery.isConnected)return;
+            for(const note of items.filter(item=>item.intent!=='delete'))recovery.append(this.recoveryCard(note,session));
+        }).catch(()=>{});
         if(session)this.e.pendingReceipt(session).then(note=>{
             if(!recovery.isConnected)return;
             if(note?.intent==='delete'){
@@ -1409,8 +1606,14 @@ export class UI {
     }
     textDialog(title,text) {const {dialog,body}=this.makeDialog(title);const area=el('textarea',{readonly:'true','aria-label':title},text);body.append(area,row(button('Скопировать',()=>this.act(()=>copy(text))),button('Закрыть',()=>dialog.close())));dialog.onclose=()=>dialog.remove();dialog.showModal();}
     generateCapturedRange(session,range,options={}) {
-        this.e.checkRange(session,range);
-        return this.e.generateSummary(session.chat.indexOf(range[0].ref),session.chat.indexOf(range.at(-1).ref),options);
+        this.e.assert(session);
+        const resolve=source=>{
+            const matches=session.chat.flatMap((message,index)=>(source.id?message.extra?.[KEY]?.id===source.id:message===source.ref)?[index]:[]);
+            return matches.length===1?matches[0]:-1;
+        };
+        const first=resolve(range[0]),last=resolve(range.at(-1));
+        if(first<0||last<first)throw Error('Выбранная граница удалена, изменила порядок или неоднозначна. Укажите её заново.');
+        return this.e.generateSummary(first,last,options);
     }
     async generating(fn,options={}) {
         const session=this.e.session();
@@ -1566,6 +1769,8 @@ export class UI {
                 draft.truncated?'Сохранить неполный текст':draft.restoreNumber!=null?`Сохранить главу №${draft.restoreNumber}`+chosen:'Сохранить'+chosen;
             save.hidden=old;
             save.disabled=busy||!editor.canSave||replacement&&incomplete();
+            recoveryLink.hidden=!draft.operationId||(!draft.commitId&&!notice.textContent);
+            recoveryLink.disabled=busy;
             leave.hidden=!replacement||!!draft.commitId;
             leave.disabled=busy;
             regen.hidden=old;regen.disabled=busy||!!draft.commitId;
@@ -1591,7 +1796,8 @@ export class UI {
         };
         const regen=button('Повторить генерацию',()=>generate(false)),more=button('Продолжить генерацию',()=>generate(true));
         const leave=button('Оставить исходную сводку',()=>dialog.close());
-        const actions=row(save,leave,more,regen,button('Скопировать',()=>this.act(()=>copy((version==='old'?originalEditor:editor).currentText()))),button('Отменить генерацию',()=>{if(generating)this.e.cancel();}),button('Отмена',()=>{if(saving){minimize.click();return;}if(generating)this.e.cancel();dialog.close();}));
+        const recoveryLink=button('Открыть восстановление',()=>this.openRecoveryFor(draft.operationId));
+        const actions=row(save,recoveryLink,leave,more,regen,button('Скопировать',()=>this.act(()=>copy((version==='old'?originalEditor:editor).currentText()))),button('Отменить генерацию',()=>{if(generating)this.e.cancel();}),button('Отмена',()=>{if(saving){minimize.click();return;}if(generating)this.e.cancel();dialog.close();}));
         if(draft.type==='summary'&&(replacement||draft.restoreNumber!=null))actions.append(this.chapterBackupButton(draft.session));
         body.append(actions);update();
         dialog.oncancel=event=>{if(saving){event.preventDefault();minimize.click();}else if(this.e.busy)this.e.cancel();};dialog.onclose=()=>{if(dialog.pensieveMinimizeClosures){dialog.pensieveMinimizeClosures--;return;}finish();};dialog.showModal();
@@ -1644,6 +1850,12 @@ export class UI {
         if(entry.type!=='summary')body.append(button('Показать содержимое',()=>{this.e.assert(session);this.showContents(entry);}));
         for(const parent of state?.ancestors??[])body.append(button(relationLabel(parent,archive.entries),()=>{this.e.assert(session);this.editEntry(parent,false);}));
         const status=el('p',{role:'status'});body.append(status);
+        const recoveryLink=button('Открыть восстановление',()=>this.openRecoveryFor(null,entry.id));
+        recoveryLink.hidden=true;
+        const syncRecoveryLink=()=>this.e.recoveryItems?.(session).then(items=>{
+            recoveryLink.hidden=!items.some(note=>note.entryId===entry.id&&note.intent!=='delete');
+        }).catch(()=>{});
+        syncRecoveryLink();
         const save=button('Сохранить изменения',async()=>{
             if(save.disabled)return;
             saving=true;updateSave();
@@ -1651,7 +1863,7 @@ export class UI {
                 this.e.assert(session);
                 await this.e.edit(entry.id,{title:title.value,text:editor.sourceText(),translation:editor.value()},{session,version:entry.version});
                 dialog.close();await this.refresh(true);
-            }catch(error){status.textContent=this.issue(error,{severity:'error'});}
+            }catch(error){status.textContent=this.issue(error,{severity:'error'});syncRecoveryLink();}
             finally{saving=false;updateSave();}
         },true);
         const updateSave=()=>{
@@ -1661,6 +1873,7 @@ export class UI {
             editor.lock(saving);
         };
         if(editable)body.append(save);
+        body.append(recoveryLink);
         updateSave();
         if(entry.history.length) {
             const versions=el('select',{'aria-label':'Предыдущая версия'});entry.history.forEach((h,i)=>versions.append(el('option',{value:i},`Версия ${h.version} — ${h.title}`)));

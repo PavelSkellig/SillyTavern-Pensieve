@@ -88,15 +88,8 @@ export class GenerationView {
     }
     async save(job) {
         this.assert(job);
-        const draft=job.draft,archive=this.engine.archive(job.session),pending=archive.pending;
-        if(!pending)return this.engine.saveDraft(draft,{title:draft.title,text:draft.text});
-        // Only resume this exact automatic save. Unrelated journals belong to Settings recovery.
-        const matches=entry=>entry&&entry.id===draft.commitId&&entry.version===draft.commitVersion&&entry.type===draft.type&&entry.title===draft.title&&entry.text===draft.text&&entry.active&&entry.sources.length===draft.range.length&&entry.sources.every((s,i)=>s.id===draft.range[i].id&&s.hash===draft.range[i].hash);
-        if(!['hide','commit'].includes(pending.type)||!draft.commitId||pending.entryId!==draft.commitId||!matches(archive.entries.find(e=>e.id===pending.entryId)))throw Error('Незавершённая операция отличается от этого результата. Откройте восстановление в настройках; повторный запрос не требуется.');
-        await this.engine.recover('complete');this.assert(job);
-        const recovered=this.engine.archive(job.session),entry=recovered.entries.find(e=>e.id===draft.commitId);
-        if(recovered.pending||!matches(entry))throw Error('Не удалось подтвердить завершение сохранения. Откройте восстановление в настройках.');
-        return entry;
+        const draft=job.draft;
+        return this.engine.saveDraft(draft,{title:draft.title,text:draft.text});
     }
     paint(job) {try{this.update(job);}catch(error){this.engine.host.report?.(error,{code:'UI-001',stage:'ui',operation:'ui',severity:'warning'});}}
     async run(job) {

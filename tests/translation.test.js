@@ -48,7 +48,8 @@ test('an unconfirmed language edit retains the previous memory and checks the se
             if(committed)f.disk=clone({metadata:c.chatMetadata,messages:c.chat});
             throw Error('Lost save response');
         };
-        f.read=()=>{throw Error('Offline');};
+        const before=f.writes;
+        f.read=()=>{if(f.writes>before)throw Error('Offline');return clone(f.disk);};
         await assert.rejects(()=>e.edit(entry.id,patch,options));
         assert.equal(selectedMemoryText(e.archive().entries[0]),original);
         assert.ok((await e.memory()).text.includes(original));
