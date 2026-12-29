@@ -297,7 +297,6 @@
 .pensieve .pv-view-heading{font-size:23px;margin:0 0 10px}
 .pensieve .pv-memory-overview{border:1px solid var(--pv-line);background:transparent;border-radius:10px;padding:8px 11px}
 .pensieve .pv-memory-overview-head{justify-content:center;gap:8px;margin:0;flex-wrap:wrap}
-.pensieve .pv-memory-overview-head .pv-memory-caption,.pensieve .pv-memory-meter{display:none}
 .pensieve .pv-memory-amount{font-size:15px;font-weight:400;line-height:1.4;margin:0}
 .pensieve .pv-connection{font-size:13px;line-height:1.4;padding:0;background:transparent!important;color:var(--pv-muted)}
 .pensieve .pv-connection::before{content:'○';margin-right:6px}.pensieve .pv-connection.pv-connected::before{content:'●';font-size:10px}.pensieve .pv-connection.pv-connected{color:var(--pv-green)}
@@ -666,7 +665,6 @@
     --pv-green-bg: #253c33;
     --pv-heading-font: Georgia, "Times New Roman", serif;
     --pv-hero: url("./assets/header_night.jpg");
-    --pv-hero-height: clamp(138px, 47.5vw, 300px);
     --pv-hero-ink: #fff2db;
 }
 :is(.pensieve, #pensieve-settings, #pensieve-restore-dock)[data-theme="ice"] {
@@ -682,7 +680,6 @@
     --pv-green-bg: #214740;
     --pv-heading-font: system-ui, -apple-system, sans-serif;
     --pv-hero: url("./assets/header_ice.jpg");
-    --pv-hero-height: clamp(134px, 46vw, 294px);
     --pv-hero-ink: #eaf8ff;
 }
 :is(.pensieve, #pensieve-settings, #pensieve-restore-dock)[data-theme="light"] {
@@ -697,7 +694,6 @@
     --pv-green: #365c3f;
     --pv-green-bg: #e5eddf;
     --pv-hero: url("./assets/header_light.jpg");
-    --pv-hero-height: clamp(126px, 43vw, 276px);
     --pv-hero-ink: #101f31;
     color-scheme: light;
 }
@@ -721,6 +717,7 @@
     border-radius:16px;
 }
 #pensieve-panel > .pv-header.pv-hero {
+    --pv-hero-art-height: clamp(68px, calc(24vw - 4.8px), 164px);
     position:relative;
     display:grid;
     grid-template-columns:minmax(0,1fr);
@@ -728,18 +725,28 @@
     justify-content:stretch;
     flex:0 0 auto;
     width:100%;
-    height:var(--pv-hero-height);
-    min-height:0;
+    height:auto;
+    min-height:max(4.5rem, var(--pv-hero-art-height));
     padding:0;
     overflow:hidden;
     border:0;
     border-bottom:1px solid var(--pv-line);
-    background-color:var(--pv-bg);
+    background:linear-gradient(90deg,var(--pv-bg),var(--pv-panel));
+    color:var(--pv-hero-ink);
+}
+#pensieve-panel > .pv-hero::before {
+    content:"";
+    position:absolute;
+    inset-block:0;
+    inset-inline-start:50%;
+    width:calc(var(--pv-hero-art-height) * 140 / 46);
+    transform:translateX(-50%);
     background-image:var(--pv-hero);
     background-position:center;
-    background-size:cover;
+    background-size:100% auto;
     background-repeat:no-repeat;
-    color:var(--pv-hero-ink);
+    mask-image:linear-gradient(90deg,transparent 43%,#000 59%,#000 82%,transparent);
+    pointer-events:none;
 }
 #pensieve-panel > .pv-hero > .pv-hero-overlay {
     display:flex;
@@ -747,9 +754,9 @@
     align-items:center;
     width:100%;
     gap:7px;
-    padding-inline-start:clamp(20px, 5.75vw, 40px);
-    /* Keep the title clear of the two 44px window controls, even when it wraps. */
-    padding-inline-end:calc(96px + env(safe-area-inset-right, 0px));
+    padding-block:.6rem;
+    padding-inline-start:clamp(10px, 4vw, 28px);
+    padding-inline-end:max(44%, calc(92px + env(safe-area-inset-right, 0px)));
 }
 #pensieve-panel .pv-brand-mark {
     display:grid;
@@ -762,14 +769,10 @@
 #pensieve-panel .pv-brand-mark .pv-outline {width:18px;height:18px}
 #pensieve-panel .pv-hero .pv-brand {text-align:left;min-width:0;flex:0 1 auto}
 #pensieve-panel .pv-hero .pv-brand h2 {
-    display:-webkit-box;
-    -webkit-box-orient:vertical;
-    -webkit-line-clamp:3;
-    overflow:hidden;
     margin:0;
     color:var(--pv-hero-ink);
-    font:600 clamp(24px, 6vw, 44px)/1.12 "Cormorant Garamond", Georgia, "Times New Roman", serif;
-    overflow-wrap:break-word;
+    font:600 clamp(1.3rem, 5.6vw, 2rem)/1.12 "Cormorant Garamond", Georgia, "Times New Roman", serif;
+    overflow-wrap:anywhere;
     word-break:normal;
     text-shadow:0 1px 5px #051017d0;
 }
@@ -805,16 +808,13 @@
 #pensieve-panel .pv-header-controls .pv-outline {width:20px;height:20px}
 #pensieve-panel > .pv-tabs {
     display:grid;
-    grid-template-columns:repeat(5,minmax(5.1em,1fr));
+    grid-template-columns:repeat(5,minmax(0,1fr));
     align-items:stretch;
     flex:0 0 auto;
     width:100%;
     gap:2px;
     padding:3px 5px;
-    font-size:clamp(10px, 2.75vw, 13px);
-    overflow-x:auto;
-    overflow-y:hidden;
-    overscroll-behavior-x:contain;
+    font-size:clamp(.625rem, 2.75vw, .8125rem);
     background:var(--pv-record);
     border-bottom:1px solid var(--pv-line);
 }
@@ -828,11 +828,11 @@
     padding:4px 1px;
     font:400 1em/1.2 var(--pv-heading-font);
     color:var(--pv-text);
-    white-space:nowrap;
+    white-space:normal;
     border:1px solid transparent;
     border-radius:0;
 }
-#pensieve-panel .pv-tabs .pv-tab-full {display:inline;white-space:nowrap;overflow-wrap:normal;word-break:keep-all}
+#pensieve-panel .pv-tabs .pv-tab-full {display:inline;white-space:normal;overflow-wrap:anywhere;word-break:normal}
 #pensieve-panel .pv-tabs .pv-outline {width:20px;height:20px}
 #pensieve-panel > .pv-tabs > button:focus-visible {outline-offset:-3px}
 #pensieve-panel > .pv-tabs > button[aria-current="page"] {border-bottom:2px solid var(--pv-bronze)}
@@ -1025,30 +1025,62 @@
     #pensieve-panel .pv-generation-connection select {font-size:16px}
 }
 #pensieve-panel .pv-memory-overview {
-    padding:12px 15px;
-    margin:0 0 14px;
+    padding:9px 11px;
+    margin:0 0 9px;
     color:var(--pv-text);
     border:1px solid var(--pv-line);
     border-radius:12px;
     background:var(--pv-record);
 }
 #pensieve-panel .pv-memory-overview-head, #pensieve-panel .pv-memory-total, #pensieve-panel .pv-memory-usage-footer {
-    display:flex;align-items:center;gap:8px;flex-wrap:wrap
+    display:flex;align-items:baseline;gap:3px 8px;flex-wrap:wrap
 }
 #pensieve-panel .pv-memory-overview-head, #pensieve-panel .pv-memory-usage-footer {justify-content:space-between}
-#pensieve-panel .pv-memory-amount {font:600 clamp(15px,4.5vw,24px)/1.3 system-ui,sans-serif;margin:0}
-#pensieve-panel .pv-memory-meter {height:10px;margin:9px 0 6px;background:var(--pv-active);border-radius:8px;overflow:hidden}
+#pensieve-panel .pv-memory-total {flex-wrap:nowrap;gap:5px}
+#pensieve-panel .pv-memory-total i {flex:none}
+#pensieve-panel .pv-memory-amount {font:600 clamp(.94rem,4.2vw,1.4rem)/1.25 system-ui,sans-serif;margin:0;overflow-wrap:anywhere}
+#pensieve-panel .pv-memory-usage-footer {margin-top:2px}
+#pensieve-panel .pv-memory-over-limit {color:var(--pv-bronze);font-weight:650}
+#pensieve-panel .pv-memory-meter {height:5px;margin:7px 0 2px;background:var(--pv-line);border-radius:8px;overflow:hidden}
 #pensieve-panel .pv-memory-meter > span {display:block;height:100%;background:var(--pv-bronze);border-radius:inherit}
-#pensieve-panel .pv-memory-caption, #pensieve-panel .pv-memory-usage-footer, #pensieve-panel .pv-macro-status {font-size:12px;color:var(--pv-muted)}
+#pensieve-panel .pv-memory-caption, #pensieve-panel .pv-memory-usage-footer, #pensieve-panel .pv-macro-status {font-size:.75rem;color:var(--pv-muted)}
+#pensieve-panel .pv-content[data-view="memory"] {overflow-anchor:none}
+#pensieve-panel .pv-memory-section[data-memory-section="current"] {margin:0;padding:0;border:0;background:none}
+#pensieve-panel .pv-memory-section-heading {display:flex;justify-content:space-between;align-items:center;gap:4px 10px;flex-wrap:wrap}
+#pensieve-panel .pv-memory-section-heading h3 {margin:0;font:600 1.25rem/1.2 var(--pv-heading-font)}
+#pensieve-panel .pv-memory-help-toggle {display:flex;align-items:center;gap:5px;min-height:38px;margin:0;padding:4px 2px;border-color:transparent;background:transparent;color:var(--pv-bronze);font-size:.8rem}
+#pensieve-panel .pv-memory-help {padding:5px 10px;margin-bottom:6px;border:1px solid var(--pv-line);border-radius:8px;background:var(--pv-record)}
+#pensieve-panel .pv-memory-help p {margin:3px 0;text-align:start;overflow-wrap:anywhere}
+#pensieve-panel .pv-memory-report > summary {display:flex;justify-content:space-between;align-items:center;gap:8px;min-height:42px;color:var(--pv-text);list-style:none}
+#pensieve-panel .pv-memory-report > summary::-webkit-details-marker {display:none}
+#pensieve-panel :is(.pv-memory-help-toggle,.pv-memory-report > summary) .pv-outline {width:15px;height:15px;color:var(--pv-bronze);transform:rotate(90deg)}
+#pensieve-panel :is(.pv-memory-help-toggle[aria-expanded="true"],.pv-memory-report[open] > summary) .pv-outline {transform:rotate(-90deg)}
+#pensieve-panel .pv-memory-card {position:relative;margin:0;border-left-width:1px;background:var(--pv-record)}
+#pensieve-panel .pv-memory-card[data-memory-state="active"] {border-color:var(--pv-bronze)}
+#pensieve-panel .pv-memory-card .pv-record-mark {display:none}
+#pensieve-panel .pv-memory-card .pv-entry-title {padding-inline-end:32px}
+#pensieve-panel .pv-memory-card .pv-record-subtitle,#pensieve-panel .pv-memory-card .pv-entry-meta {overflow-wrap:anywhere}
+#pensieve-panel .pv-memory-card .pv-compression {margin:0}
+#pensieve-panel .pv-memory-card .pv-compression > summary {min-height:30px;padding:4px 0;overflow-wrap:anywhere}
+#pensieve-panel .pv-memory-card > .pv-entry-actions {grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,1.5fr);margin:5px 0 0}
+#pensieve-panel .pv-memory-card .pv-entry-actions button {min-height:44px;font-size:.75rem;overflow-wrap:anywhere}
+#pensieve-panel .pv-memory-card .pv-entry-actions button i {display:none}
+#pensieve-panel .pv-memory-card > .pv-entry-more {margin:0}
+#pensieve-panel .pv-memory-card > .pv-entry-more[open] {margin-top:6px}
+#pensieve-panel .pv-memory-card > .pv-entry-more > summary {position:absolute;inset-block-start:3px;inset-inline-end:5px;display:grid;place-items:center;min-width:34px;min-height:31px;padding:0 4px;font-size:19px;line-height:1;color:var(--pv-bronze);list-style:none}
+#pensieve-panel .pv-memory-card > .pv-entry-more > summary::-webkit-details-marker {display:none}
+#pensieve-panel .pv-content[data-selecting="true"] .pv-memory-card > .pv-entry-more > summary {inset-inline-end:52px}
+#pensieve-panel > .pv-footer {background:var(--pv-bg)}
 #pensieve-panel .pv-memory-selection-tools {
     display:flex;
-    flex:0 0 auto;
+    flex:0 1 auto;
     align-items:center;
+    flex-wrap:wrap;
     gap:6px;
     min-height:44px;
 }
-#pensieve-panel .pv-memory-selection-tools button {min-height:44px;padding:5px 9px;font-size:12px;white-space:nowrap}
-#pensieve-panel .pv-memory-selection-tools button:last-child {inline-size:8.5em;font-variant-numeric:tabular-nums}
+#pensieve-panel .pv-memory-selection-tools button {min-height:44px;padding:5px 9px;font-size:.75rem;white-space:normal;overflow-wrap:anywhere}
+#pensieve-panel .pv-memory-selection-tools button:last-child {font-variant-numeric:tabular-nums}
 #pensieve-panel .pv-memory-selection-tools button[aria-pressed="true"] {
     background:var(--pv-active);
     border-color:var(--pv-bronze);
@@ -1108,11 +1140,10 @@
 #pensieve-restore-dock button:hover {background:var(--pv-active);border-color:var(--pv-bronze)}
 @media (max-width:600px) {
     #pensieve-panel {width:calc(100vw - 12px);max-width:calc(100vw - 12px);border-radius:12px}
-    #pensieve-panel > .pv-header.pv-hero {background-position:right center}
+    #pensieve-panel > .pv-header.pv-hero {--pv-hero-art-height:clamp(68px, calc(24vw - 2.88px), 164px)}
 }
 @media (max-height:520px) {
-    #pensieve-panel > .pv-header.pv-hero {height:clamp(74px,24dvh,120px)}
-    #pensieve-panel .pv-hero .pv-brand h2 {font-size:clamp(21px,5vw,28px);-webkit-line-clamp:2}
+    #pensieve-panel > .pv-header.pv-hero {--pv-hero-art-height:clamp(56px, 19dvh, 100px)}
 }
 
 #pensieve-panel .pv-basic-options{min-width:0;width:100%;box-sizing:border-box}#pensieve-panel .pv-basic-options>h4{margin:12px 0 5px;font:600 17px/1.4 Georgia,serif}#pensieve-panel .pv-basic-options>label:has(>input[type="checkbox"]){display:flex;flex-direction:row;align-items:center;gap:8px;min-height:36px;cursor:pointer}
@@ -1141,8 +1172,7 @@
         margin: 0 auto;
         max-height: calc(var(--pv-visible-height, 100dvh) - 8px);
     }
-    #pensieve-panel.pv-keyboard-open > .pv-hero {height:68px}
-    #pensieve-panel.pv-keyboard-open .pv-hero .pv-brand h2 {font-size:17px;-webkit-line-clamp:1}
+    #pensieve-panel.pv-keyboard-open > .pv-header.pv-hero {--pv-hero-art-height:58px;min-height:68px}
     #pensieve-panel.pv-keyboard-open .pv-footer { display: none; }
     .pensieve.pv-editor.pv-keyboard-open .pv-content {
         max-height: calc(var(--pv-visible-height, 100dvh) - 72px);

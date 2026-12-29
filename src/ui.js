@@ -313,12 +313,13 @@ export class UI {
         catch(error){this.issue(error);await this.refresh(false).catch(()=>{});return null;}
     }
     open(tab=this.tab) {
-        const force=this.windowState==='closed'||this.windowState==='minimized'&&tab!=='prompts';
+        const reopening=this.windowState==='closed';
+        const force=reopening||this.windowState==='minimized'&&tab!=='prompts';
         this.windowState='open';this.lastMinimizedOperation=false;this.restoreDock.hidden=true;
         if(!this.panel.open)this.panel.show();
         // ST replaces chat metadata before emitting CHAT_CHANGED. Check the live
         // session synchronously, including during a pending chat network request.
-        this.go(tab,force);
+        this.go(tab,force,{resetMemory:tab==='memory'&&(reopening||this.tab!==tab)});
         this.syncOperationDock();
         this.resumeDirty=false;
     }
@@ -353,28 +354,29 @@ export class UI {
             scroll:this.content.scrollTop,overlap:this.content.querySelector('[aria-label="Повторная обработка"]')?.value,
             preview:!!this.content.querySelector('.pv-preview-details[open]'),help:!!this.content.querySelector('.pv-archive-help[open]'),
             memoryReport:!!this.content.querySelector('.pv-memory-report[open]'),
+            memoryHelp:this.content.querySelector('.pv-memory-help-toggle')?.getAttribute('aria-expanded')==='true',
             openEntries:[...this.content.querySelectorAll('[data-entry-id] .pv-entry-more[open]')].map(n=>n.closest('[data-entry-id]').dataset.entryId),
             openTree:[...this.content.querySelectorAll('[data-parent-entry][open]')].map(n=>n.dataset.parentEntry),maintenance:!!this.content.querySelector('.pv-maintenance[open]'),
             openContents:[...this.content.querySelectorAll('[data-contents-branch][aria-expanded="true"]')].map(node=>node.dataset.contentsBranch),
         });
     }
-    restoreView() {
+    restoreView({resetMemory=false}={}) {
         this.content.dataset.ready='true';
         this.resumeDirty=false;
         const saved=this.workspaceViews?.get(JSON.stringify([this.renderSession?.key??null,this.tab]));if(!saved)return;
         const overlap=this.content.querySelector('[aria-label="Повторная обработка"]');if(overlap&&[...overlap.options].some(o=>o.value===saved.overlap))overlap.value=saved.overlap;
         const preview=this.content.querySelector('.pv-preview-details');if(preview)preview.open=saved.preview;
-        const report=this.content.querySelector('.pv-memory-report');if(report)report.open=!!saved.memoryReport;
+        const report=this.content.querySelector('.pv-memory-report');if(report)report.open=!resetMemory&&saved.memoryReport;
         const help=this.content.querySelector('.pv-archive-help');if(help)help.open=saved.help;
         for(const details of this.content.querySelectorAll('[data-entry-id] .pv-entry-more'))details.open=saved.openEntries.includes(details.closest('[data-entry-id]').dataset.entryId);
         const maintenance=this.content.querySelector('.pv-maintenance');if(maintenance)maintenance.open=!!saved.maintenance;
-        this.content.scrollTop=saved.scroll;
+        this.content.scrollTop=resetMemory?0:saved.scroll;
     }
-    async go(tab,force=false) {
+    async go(tab,force=false,{resetMemory=tab==='memory'&&this.tab!==tab}={}) {
         if(this.tab==='prompts'&&tab!=='prompts'&&!await this.leavePromptDraft())return;
         if(!force&&this.canReuseView(tab))return;
         this.tab=tab;this.showNotice('');
-        return this.render().catch(error=>this.issue(error,{code:'UI-001',stage:'ui',severity:'warning'}));
+        return this.render(null,{resetMemory}).catch(error=>this.issue(error,{code:'UI-001',stage:'ui',severity:'warning'}));
     }
     memorySnapshot(){return trace({code:'MEM-005',stage:'tokens'},()=>bounded(()=>this.e.refreshMemory(),this.e.policy().tokensTimeout));}
     postSaveRefresh(){this.refresh(true,this.e.peekMemory?.()).catch(error=>this.issue(error,{code:'UI-001',stage:'ui',severity:'warning'}));}
@@ -396,7 +398,7 @@ export class UI {
             if(section)this.updateContextSavings(section,this.e.archive(session),session,memory);
         }
     }
-    async render(snapshot=null) {
+    async render(snapshot=null,{resetMemory=false}={}) {
         const stamp=++this.renderId;this.applyTheme();
         this.rememberView();this.content.dataset.ready='false';
         this.content.dataset.view=this.tab;
@@ -434,24 +436,41 @@ export class UI {
         if(bytes(archive)>WARN_ARCHIVE_BYTES)this.content.append(el('div',{class:'pv-warning'},'Архив больше 5 MiB. Сохраните резервную копию JSON.'));
         if(this.tab==='home')this.home(archive,session);
         if(this.tab==='archive')this.archiveView(archive);
-        if(this.tab==='memory')await this.memoryView(archive,stamp);
-        this.restoreView();
+        if(this.tab==='memory')this.memoryView(archive,stamp,{resetMemory});
+        this.restoreView({resetMemory});
     }
-    async macroNote(node,pill,position){
+    async macroNote(node,pill,position,usage){
         let configuration,owner,info;try{configuration=this.e.host.configuration?.();owner=this.e.key();info=await bounded(()=>this.e.host.macroPresence(),2000);}catch{info={status:'unknown'};}
         if(!node.isConnected)return;try{if(owner&&owner!==this.e.key()||configuration!==undefined&&configuration!==this.e.host.configuration?.()){node.textContent='Настройки промпта изменились. Обновите просмотр памяти.';return;}}catch{return;}
         if(info?.status==='present'){pill.textContent='Через макрос';node.className='pv-muted pv-macro-status';node.textContent='{{memory_echo}} найден во включённом тексте пресета и имеет приоритет над автоматической вставкой. Окончательная подстановка определяется при сборке запроса.';}
         else if(position!==-1){node.className='pv-muted pv-macro-status';node.textContent='Выбрана автоматическая подстановка. Если {{memory_echo}} появится в полном запросе, он получит приоритет.';}
-        else{pill.textContent='Проверьте макрос';node.className='pv-warning pv-macro-status';node.textContent=info?.status==='missing'?'Во включённых текстах пресета {{memory_echo}} не найден. Добавьте его в используемый промпт SillyTavern. Динамические вставки проверяются при отправке.':'Наличие {{memory_echo}} ещё не подтверждено. Проверьте используемый пресет SillyTavern; в текст ролевого чата макрос вставлять не нужно.';}
+        else{
+            pill.textContent='Проверьте макрос';
+            if(info?.status==='missing'){
+                node.className='pv-warning pv-macro-status';
+                node.textContent='Во включённых текстах пресета {{memory_echo}} не найден. Добавьте его в используемый промпт SillyTavern. Динамические вставки проверяются при отправке.';
+                usage.append(node);
+            }else node.textContent='Наличие {{memory_echo}} ещё не подтверждено. Проверьте используемый пресет SillyTavern; в текст ролевого чата макрос вставлять не нужно.';
+        }
     }
-    memoryUsage(memory=this.lastMemory) {
+    memoryUsage(memory,help) {
         const settings=this.e.settings(),section=el('section',{class:'pv-memory-overview','aria-label':'Использование Memory Echo'}),tokens=Number.isFinite(memory?.tokens)?memory.tokens:null,limit=Number(settings.tokenLimit),hasLimit=Number.isFinite(limit)&&limit>0,enabled=!!memory?.enabled,position=Number(settings.position),mode=({'-1':'Через макрос','0':'После промпта','1':'Внутри чата','2':'Перед промптом'})[position]??'Не определён';
         const title=el('div',{class:'pv-memory-overview-head'}),amount=el('div',{class:'pv-memory-total'}),pill=el('span',{class:'pv-delivery-mode',title:'Выбранный режим: '+mode},enabled?mode:'Передача выключена');amount.append(el('i',{class:'fa-solid fa-database','aria-hidden':'true'}),el('p',{class:'pv-memory-amount'},tokens===null?'Статистика недоступна':`≈ ${tokens.toLocaleString('ru-RU')}${hasLimit?' / '+limit.toLocaleString('ru-RU'):''} токенов`));title.append(amount,pill);section.append(title);
-        if(hasLimit&&tokens!==null){const ratio=100*tokens/limit,meter=el('div',{class:'pv-memory-meter',role:'progressbar','aria-label':'Использование лимита Memory Echo','aria-valuemin':'0','aria-valuemax':'100','aria-valuenow':String(Math.min(100,Math.max(0,ratio)))}),fill=el('span');fill.style.width=`${Math.min(100,Math.max(0,ratio))}%`;meter.append(fill);const footer=el('div',{class:'pv-memory-usage-footer'});footer.append(el('span',{},`${ratio.toLocaleString('ru-RU',{maximumFractionDigits:1})}% лимита`),el('span',{},`${tokens<=limit?'Осталось: ':'Превышение: '}${Math.abs(limit-tokens).toLocaleString('ru-RU')}`));section.append(meter,footer);}
-        section.append(el('p',{class:'pv-memory-caption'},'Токены фактически сформированного блока Memory Echo.'));
+        if(hasLimit&&tokens!==null){
+            const ratio=100*tokens/limit,fillRatio=Math.min(100,Math.max(0,ratio)),remaining=limit-tokens;
+            const footer=el('div',{class:'pv-memory-usage-footer'});
+            footer.append(el('span',{},`${ratio.toLocaleString('ru-RU',{maximumFractionDigits:1})}% лимита`),
+                el('span',{class:remaining<0?'pv-memory-over-limit':''},`${remaining<0?'Превышение: ':'Осталось: '}${Math.abs(remaining).toLocaleString('ru-RU')}`));
+            const meter=el('div',{class:'pv-memory-meter',role:'progressbar','aria-label':'Использование лимита Memory Echo','aria-valuemin':'0','aria-valuemax':'100','aria-valuenow':String(fillRatio)}),fill=el('span');
+            fill.style.width=`${fillRatio}%`;meter.append(fill);section.append(footer,meter);
+        }
+        help.append(el('p',{class:'pv-memory-caption'},'Токены фактически сформированного блока Memory Echo.'));
         if(!enabled)section.append(el('p',{class:'pv-warning'},'Передача памяти выключена. Этот блок сейчас не отправляется.'));
         else if(memory.blocked)section.append(el('p',{class:'pv-warning'},memory.reason));
-        if(enabled){const warning=el('p',{class:'pv-muted pv-macro-status'},'Проверка макроса в используемом пресете…');section.append(warning);this.macroNote(warning,pill,position);}
+        if(enabled){
+            const note=el('p',{class:'pv-muted pv-macro-status'},'Проверка макроса в используемом пресете…');
+            help.append(note);this.macroNote(note,pill,position,section);
+        }
         return section;
     }
     contextSavingsView(archive,session){
@@ -679,15 +698,15 @@ export class UI {
             bookmark.append(outlineIcon('bookmark'));
             top.append(bookmark);
             card.addEventListener('click',guardAction(event=>{
-                if(this.memorySelecting&&!event.target.closest('button,a,input,label,select,textarea,summary'))toggleBookmark();
+                if(this.memorySelecting&&event.target.closest('.pv-memory-card')===card&&!event.target.closest('button,a,input,label,select,textarea,summary'))toggleBookmark();
             },{stage:'handler',operation:'ui',severity:'warning'}));
         }
         const range=this.sourceRanges?.get(e.id),location=range?`${range.historical?'Исторические сообщения':'Сообщения'} ${range.start+1}–${range.end+1}`:'Порядок источников требует проверки';
         const status=e.type==='summary'?`${location} · ${e.sources.length} шт.`:`${location} · ${e.type==='arc'?'Глав':'Частей'}: ${childrenIds(e).length}`;
         const metadataLabel=`${status} · Версия ${e.version}`,metadata=el('small',{class:'pv-entry-meta'},metadataLabel);main.append(metadata);
-        this.recordTokenCount(e).then(tokens=>{metadata.textContent=`${metadataLabel} · ≈ ${tokens.toLocaleString('ru-RU')} токенов`;});
+        if(!activeView||!this.recordCompression(e)?.values)this.recordTokenCount(e).then(tokens=>{metadata.textContent=`${metadataLabel} · ≈ ${tokens.toLocaleString('ru-RU')} токенов`;});
         if(state.gate==='blocked')heading.append(el('span',{class:'pv-gate-status'},this.lastMemory.limitExceeded?'Не помещается в лимит':'Не внедряется: блокировка'));
-        const details=el('details',{class:'pv-entry-more'}),more=el('summary',{'aria-label':`Дополнительные действия: ${display}`},activeView?'Дополнительно':'···');details.append(more);
+        const details=el('details',{class:'pv-entry-more'}),more=el('summary',{'aria-label':`Дополнительные действия: ${display}`},'⋯');details.append(more);
         if(state.note)details.append(el('p',{class:'pv-status-note'},state.note));
         const compression=this.compressionDetails(e);if(activeView)card.append(compression);else details.append(compression);
         if(hasDetachedSources(e))details.append(el('p',{class:'pv-muted'},e.type==='summary'?'Источники относятся к сохранённой копии: они не привязаны к сообщениям этого чата. Доступны текст и редактирование; восстановление или перегенерация по чужим исходникам невозможны.':'Диапазон относится к сохранённой копии. Перегенерация использует тексты дочерних записей из архива.'));
@@ -810,7 +829,8 @@ export class UI {
             finally{refresh.disabled=false;}
         });
         preview.append(facts,row(refresh,copyText),block);
-        report.append(el('summary',{},'Что получает модель'),preview,inspection);
+        const summary=el('summary',{},'Что получает модель');
+        summary.append(outlineIcon('chevron'));report.append(summary,preview,inspection);
         this.paintMemoryInspection(inspection,session);
         render(memory,archive.entries,this.recordTokenCounts);
         return report;
@@ -839,25 +859,39 @@ export class UI {
         const section=this.content?.querySelector('.pv-memory-inspection');
         if(section)this.paintMemoryInspection(section,this.isCurrentSession()?this.renderSession:null);
     }
-    async memoryView(archive,stamp) {
+    memoryView(archive,stamp,{resetMemory=false}={}) {
         const memory=this.lastMemory,state=this.viewState;if(stamp!==this.renderId)return;
         const entryIds=new Set(archive.entries.map(entry=>entry.id));
         for(const key of Object.values(SELECTION_KEYS))this[key]=this[key].filter(id=>entryIds.has(id));
         this.memorySelectionTools.hidden=!entryIds.size;
         this.updateMemorySelection();
-        this.content.append(this.memoryUsage(memory));
+        const help=el('div',{id:'pv-memory-help',class:'pv-memory-help',hidden:true});
+        this.content.append(this.memoryUsage(memory,help));
         for(const warning of memory.orderWarnings??[])this.content.append(el('p',{class:'pv-warning'},warning));
         const index=hierarchyIndex(archive.entries),covered=new Set(state.current.flatMap(e=>[e.id,...index.descendants(e)])),archived=archive.entries.filter(e=>!covered.has(e.id)),eligible=new Set(archived.map(e=>e.id)),roots=archived.filter(e=>!(index.parents.get(e.id)??[]).some(parent=>eligible.has(parent.id))),displayed=new Set();
         const saved=this.workspaceViews?.get(JSON.stringify([this.renderSession?.key??null,'memory'])),openTree=new Set(saved?.openTree??[]);
         const nodeFor=entry=>{
             if(displayed.has(entry.id)){const reference=iconButton(entryDisplayTitle(entry,archive.entries)+' · связанная запись',()=>this.editEntry(entry,false),'fa-link');reference.classList.add('pv-tree-reference');return reference;}
-            displayed.add(entry.id);const node=el('div',{class:'pv-memory-node','data-level':entry.type});node.append(this.entryCard(entry,archive,true));
+            displayed.add(entry.id);
+            const node=el('div',{class:'pv-memory-node','data-level':entry.type}),card=this.entryCard(entry,archive,true);
+            node.append(card);
             const children=childrenIds(entry).map(id=>index.byId.get(id)).filter(Boolean);
-            if(children.length){const branch=el('details',{class:'pv-memory-children','data-parent-entry':entry.id}),label=entry.type==='volume'?'Входящие части':'Входящие главы',content=el('div',{class:'pv-memory-branches'});branch.append(el('summary',{},`${label}: ${children.length}`),content);let populated=false;branch.addEventListener('toggle',()=>{if(branch.open&&!populated){populated=true;for(const child of children)content.append(nodeFor(child));}});branch.open=openTree.has(entry.id);node.append(branch);}
+            if(children.length){const branch=el('details',{class:'pv-memory-children','data-parent-entry':entry.id}),label=entry.type==='volume'?'Входящие части':'Входящие главы',content=el('div',{class:'pv-memory-branches'});branch.append(el('summary',{},`${label}: ${children.length}`),content);let populated=false;branch.addEventListener('toggle',()=>{if(branch.open&&!populated){populated=true;for(const child of children)content.append(nodeFor(child));}});branch.open=openTree.has(entry.id);card.querySelector('.pv-entry-more > summary').after(branch);}
             return node;
         };
-        for(const [name,title,entries]of [['current',Number(this.e.settings().position)===-1?'Доступно через Memory Echo':'Активная память',state.current],['archive','Только в архиве',this.e.orderEntries(chronological(roots)).entries]]){
-            const section=el('section',{class:'pv-memory-section','data-memory-section':name});section.append(el('h3',{},title),el('p',{class:'pv-memory-description'},name==='current'?'В блок входят только активные верхние записи. Вложенные части и главы доступны для просмотра и отдельно повторно не подставляются.':'Сохранённые записи, которые сейчас не участвуют в передаче модели. Статистика каждого уровня хранится отдельно.'));
+        for(const [name,title,entries]of [['current','Активная память',state.current],['archive','Только в архиве',this.e.orderEntries(chronological(roots)).entries]]){
+            const section=el('section',{class:'pv-memory-section','data-memory-section':name}),heading=el('h3',{},title);
+            if(name==='current'){
+                const toggle=button('Подробнее',()=>setExpanded(help.hidden));
+                toggle.classList.add('pv-memory-help-toggle');
+                toggle.setAttribute('aria-controls',help.id);
+                toggle.append(outlineIcon('chevron'));
+                const setExpanded=expanded=>{help.hidden=!expanded;toggle.setAttribute('aria-expanded',String(expanded));};
+                setExpanded(!resetMemory&&!!saved?.memoryHelp);
+                help.append(el('p',{class:'pv-memory-description'},'В блок входят только активные верхние записи. Вложенные части и главы доступны для просмотра и отдельно повторно не подставляются.'));
+                const header=el('div',{class:'pv-memory-section-heading'});
+                header.append(heading,toggle);section.append(header,help);
+            }else section.append(heading,el('p',{class:'pv-memory-description'},'Сохранённые записи, которые сейчас не участвуют в передаче модели. Статистика каждого уровня хранится отдельно.'));
             if(!entries.length)section.append(el('p',{class:'pv-muted'},name==='current'?'В передаваемом блоке нет активных записей.':'Отдельных архивных записей нет.'));
             for(const entry of entries)section.append(nodeFor(entry));this.content.append(section);
             if(name==='current')this.content.append(this.memoryReport(this.renderSession,memory,archive));

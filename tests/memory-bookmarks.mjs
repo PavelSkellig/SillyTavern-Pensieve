@@ -38,6 +38,7 @@ try {
         const ui=new UI({
             settings:()=>settings,session:()=>session,key:()=>session.key,assert:()=>{},archive:()=>archive,
             policy:()=>({tokensTimeout:500}),refreshMemory:async()=>memory,orderEntries:list=>narrativeOrder(list,entries,chat),
+            estimateMemoryText:async()=>15,
             host:{context:()=>hostContext,count:async()=>15,inject:()=>{},report:error=>{console.error(error.stack??error);}},
         });
         await ui.mount(await (await fetch('/panel.html')).text());
@@ -128,7 +129,8 @@ try {
     }
     await bookmark(card('volume')).tap();
     assert.equal(await bookmark(card('volume')).getAttribute('aria-checked'),'true');
-    await card('volume').locator('xpath=..').getByText('Входящие части:',{exact:false}).tap();
+    await card('volume').locator(':scope > .pv-entry-more > summary').tap();
+    await card('volume').getByText('Входящие части:',{exact:false}).tap();
     await bookmark(card('part')).tap();
     assert.equal(await bookmark(card('part')).getAttribute('aria-checked'),'true');
     await panel.getByRole('button',{name:'Выбрано: 4',exact:true}).tap();
